@@ -14,6 +14,16 @@ export async function runAction(fn: () => Promise<{ error?: string }>): Promise<
   }
 }
 
+/**
+ * รอบนี้ "ลืมเช็คเอาต์" แล้วหรือยัง = เลย 06:00 (เวลาไทย) ของวันถัดจากวันที่เช็คอิน
+ * ก่อนหน้านั้นถือว่ายังทำงานข้ามคืนอยู่ — ห้ามปิดด่วน เพราะจะตัดเวลาเป็น 23:59 และเสีย OT
+ */
+export function isForgottenSession(checkedInAt: string, now: number): boolean {
+  const HOUR = 3_600_000
+  const day = (ms: number) => new Date(ms).toISOString().slice(0, 10)
+  return day(now + (7 - 6) * HOUR) > day(Date.parse(checkedInAt) + 7 * HOUR)
+}
+
 export const UNDO_WINDOW_MS = 5 * 60 * 1000
 
 /** รอบที่เพิ่งเช็คเอาต์และยังยกเลิกได้ — กติกาเดียวกับ undoCheckout ฝั่งเซิร์ฟเวอร์ */

@@ -282,6 +282,15 @@ async function main() {
   for (const id of ['u-late', 'u-paid', 'u-dup', 'u-other']) assert.ok(row(id)!.checked_out_at, `${id} ต้องไม่ถูกแตะ`)
   pass('undoCheckout: นาทีที่ 4 ได้ · นาทีที่ 6 / คิดสลิปแล้ว / มีรอบใหม่ / ของคนอื่น ไม่ได้')
 
+  // ปิดด่วน: รอบวันนี้ไม่ได้ · ค้างสองวันได้
+  put('q-now', { checked_in_at: ago(1), checked_out_at: null }); put('q-old', { checked_in_at: ago(48 * 60), checked_out_at: null })
+  assert.match((await checkin.quickCheckoutStale('q-now')).error!, /06:00/)
+  assert.equal(row('q-now')!.checked_out_at, null)
+  assert.deepEqual(await checkin.quickCheckoutStale('q-old'), { success: true })
+  assert.match(String(row('q-old')!.checked_out_at), /T16:59:59/)
+  assert.match(String(row('q-old')!.note), /\[Auto\]/)
+  pass('quickCheckoutStale: ก่อน 06:00 ของวันถัดไปปิดด่วนไม่ได้')
+
   // ── 5d. แอดมินลงย้อนหลัง + แก้รอบที่ระบบปิดให้ ───────────────────────────────
   loginAs(ADMIN)
   const form = (o: Record<string, string>) => { const fd = new FormData(); for (const [k, v] of Object.entries(o)) fd.set(k, v); return fd }

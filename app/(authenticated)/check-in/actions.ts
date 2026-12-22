@@ -6,6 +6,7 @@ import { logActivity } from '@/lib/logger'
 import { revalidatePath } from 'next/cache'
 import { requireAuth } from '@/lib/auth'
 import { readAllRows } from '@/lib/read-all-rows'
+import { isForgottenSession } from './checkin-client'
 import type { DutyInput } from '../salary/compute'
 import { ONSITE_ARRIVED_STATUS, ONSITE_JOB_TYPE, shouldAdvanceToOnsite } from '../jobs/board-logic'
 import { canUseEvent } from '../jobs/ticket-logic'
@@ -560,8 +561,8 @@ export async function checkOut(formData: FormData) {
 // 23:59:59 ของวันที่ check-in แล้ว tag note "[Auto] ตัด end-of-day" เพื่อให้
 // admin/รายงานเห็นชัดว่า record นี้ปิดโดยระบบ ไม่ใช่ผู้ใช้
 //
-// Backend gate: อนุญาตเฉพาะ session ที่ "stale" จริงๆ (checked_in_at < วันนี้
-// 00:00 Bangkok) เพื่อกัน user ใช้ปุ่มนี้ปิด session วันนี้แบบเลี่ยงรูป
+// Backend gate: อนุญาตเฉพาะ session ที่เลย 06:00 ของวันถัดไปแล้ว (isForgottenSession)
+// กันทั้งการปิด session วันนี้แบบเลี่ยงรูป และคนที่ยังทำงานข้ามคืนเผลอกดแล้วเสีย OT
 
 export async function quickCheckoutStale(checkinId: string) {
   const { userId } = await getSession()
@@ -581,10 +582,9 @@ export async function quickCheckoutStale(checkinId: string) {
 
   // กัน user ใช้ปุ่มนี้กับ session วันนี้ — ต้องผ่านขั้น check-out + รูปปกติ
   const bangkokOffset = 7 * 60 * 60 * 1000
-  const todayStr = new Date(Date.now() + bangkokOffset).toISOString().split('T')[0]
   const checkinDateStr = new Date(new Date(record.checked_in_at).getTime() + bangkokOffset).toISOString().split('T')[0]
-  if (checkinDateStr >= todayStr) {
-    return { error: 'ใช้ปุ่มนี้ได้เฉพาะ session ที่ค้างจากวันก่อน — กรุณา Check-out ปกติ' }
+  if (!isForgottenSession(record.checked_in_at, Date.now())) {
+    return { error: 'ปิดด่วนได้หลัง 06:00 ของวันถัดไป — ถ้าเลิกงานแล้วกรุณา Check-out ปกติ' }
   }
 
   // ตัดที่ 23:59:59 ของวันที่ check-in (Bangkok) — สื่อความหมาย "ปิดที่สิ้นวัน"

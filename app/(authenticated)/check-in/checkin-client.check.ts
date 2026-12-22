@@ -5,7 +5,7 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { NET_ERROR, retroSchedule, runAction, undoableCheckouts } from './checkin-client'
+import { isForgottenSession, NET_ERROR, retroSchedule, runAction, undoableCheckouts } from './checkin-client'
 
 async function main() {
   // เน็ตหลุด → ได้ข้อความ ไม่ throw · ผลปกติผ่านตามเดิม
@@ -33,6 +33,15 @@ async function main() {
   assert.equal(count({ paid_slip_id: 's' }), 0, 'คิดสลิปแล้ว')
   assert.equal(count({}, ['office']), 0, 'เปิดรอบใหม่แล้ว')
   assert.equal(count({}, ['onsite']), 1, 'คนละประเภท')
+
+  // ข้ามคืน vs ลืมเช็คเอาต์ (เวลาไทย)
+  const forgot = (inAt: string, nowAt: string) => isForgottenSession(new Date(`${inAt}+07:00`).toISOString(), Date.parse(`${nowAt}+07:00`))
+  assert.equal(forgot('2026-12-22T09:00:00', '2026-12-22T23:59:00'), false)
+  assert.equal(forgot('2026-12-22T09:00:00', '2026-12-23T00:00:00'), false, 'เที่ยงคืน = ยังทำงาน')
+  assert.equal(forgot('2026-12-22T09:00:00', '2026-12-23T05:59:59'), false)
+  assert.equal(forgot('2026-12-22T09:00:00', '2026-12-23T06:00:00'), true)
+  assert.equal(forgot('2026-12-23T00:30:00', '2026-12-23T09:00:00'), false, 'เริ่มหลังเที่ยงคืน = งานของวันใหม่')
+  assert.equal(forgot('2026-12-31T20:00:00', '2027-01-01T07:00:00'), true, 'ข้ามปี')
 
   // ฟอร์มย้อนหลัง
   const ev = { event_date: '2026-12-31T00:00:00+00:00', event_time: '18:00:00', event_end_time: '02:00:00' }

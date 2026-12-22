@@ -4347,8 +4347,8 @@ export default function HowtoView({ view = 'landing' }: { view?: HowtoViewType }
                 icon={<AlertCircle className="h-4 w-4" />}
                 titleTh="🔔 แจ้งเตือน session ค้างจากวันก่อน"
                 titleEn="🔔 Stale-session sticky banner"
-                descTh="ถ้ามีรอบจากวันก่อนยังไม่ได้ checkout จะมีแถบสีส้มลอยบนสุดของหน้า พร้อมปุ่ม &quot;ไป Checkout →&quot; กดแล้วหน้าจะ scroll ไปการ์ดนั้นให้"
-                descEn="If a previous-day session was never closed, an orange banner sticks to the top of the page with a jump-to button."
+                descTh="ทำงานเลยเที่ยงคืนให้กด Check-out ปกติเมื่อเลิกงาน ระบบนับเวลาต่อเนื่องให้ — ถ้าเลย 06:00 ของวันถัดไปแล้วยังไม่ checkout จะมีแถบสีส้มพร้อมปุ่ม &quot;ไป Checkout →&quot; และปุ่ม Check-out ด่วน (ตัดเวลา 23:59 และไม่คิด OT จนกว่าแอดมินใส่เวลาจริง)"
+                descEn="Working past midnight? Check out normally when you finish. After 06:00 the next day an open session gets an orange banner and a quick check-out (cut at 23:59, no OT until an admin enters the real time)."
                 isEn={isEn}
               />
             </div>
