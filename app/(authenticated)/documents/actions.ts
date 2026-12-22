@@ -11,7 +11,7 @@ import {
   DOC_TYPES, TRANSITIONS, EDITABLE_STATUSES, SC_LOCKED_META_KEYS, SC_LOCKED_PARTY_KEYS,
   calcDocumentTotals, calcItemAmount,
   canTransition, canViewDocument, isMetaEmpty, isOwnDocPath, sanitizeMeta, stripFileMeta,
-  FILE_META_KEYS, PERSONAL_DOC_TYPES,
+  ADMIN_ONLY_META_KEY, FILE_META_KEYS, PERSONAL_DOC_TYPES, isSelfCertificate,
   type DocAction, type DocBrandRow, type DocTypeCode, type DocumentItemRow,
   type DocumentLogRow, type DocumentRow, type VatMode,
 } from './doc-types'
@@ -220,7 +220,7 @@ async function scDefaultsFor(
   const p = (profileRes.data || {}) as Record<string, string | null>
   // ชื่อถูกล็อกให้ผู้ขอแก้ไม่ได้ — ถ้าโปรไฟล์ไม่มีชื่อต้องบอกตั้งแต่ต้น ไม่ใช่ตันตอนส่งอนุมัติ
   if (!p.full_name?.trim()) {
-    return { error: 'โปรไฟล์ของคุณยังไม่มีชื่อ-นามสกุล — แก้ในหน้าโปรไฟล์ก่อนขอหนังสือรับรองเงินเดือน' }
+    return { error: 'โปรไฟล์ของคุณยังไม่มีชื่อ-นามสกุล — แก้ในหน้าโปรไฟล์ก่อนขอหนังสือรับรอง' }
   }
   // ที่อยู่ในโปรไฟล์เก็บเป็น JSON (lib/thai-address.ts) — แปลงเป็นบรรทัดเดียวสำหรับหัวเอกสาร
   const address = p.address ? formatAddress(parseAddress(p.address)) : ''
@@ -281,9 +281,9 @@ export async function createDocument(params: { brand_code: string; doc_type: Doc
     return { error: 'แบรนด์นี้ไม่ได้จดทะเบียน VAT — ออกใบกำกับภาษีไม่ได้' }
   }
 
-  // SC: ร่างเกิดมาพร้อมข้อมูลของผู้ขอเลย — ไม่มีข้อมูลเงินเดือนก็ไม่ให้สร้าง
+  // SC/EC: ร่างเกิดมาพร้อมข้อมูลของผู้ขอเลย — ไม่มีข้อมูลเงินเดือนก็ไม่ให้สร้าง
   let seed: Record<string, unknown> = {}
-  if (params.doc_type === 'SC') {
+  if (isSelfCertificate(params.doc_type)) {
     const res = await scDefaultsFor(supabase, userId)
     if ('error' in res) return { error: res.error }
     const { meta, ...party } = res.defaults
@@ -366,11 +366,11 @@ export async function saveDraft(id: string, payload: SaveDraftPayload) {
   const dbMeta = (doc.meta || {}) as Record<string, unknown>
   for (const k of FILE_META_KEYS) if (k in dbMeta) metaOut[k] = dbMeta[k]
 
-  // ── ยาม SC ────────────────────────────────────────────────────────────────
+  // ── ยาม SC/EC ────────────────────────────────────────────────────────────────
   // พนักงานออกหนังสือรับรองเงินเดือนให้ตัวเองได้ แต่ตัวเลขต้องมาจากฐานข้อมูล
   // ไม่ใช่จาก payload — ทิ้งค่าที่ client ส่งมาแล้ว derive ใหม่ฝั่ง server เสมอ
   // (เจ้าของเอกสารคือผู้ถูกรับรอง; admin แก้ได้ตามที่กรอก)
-  if (doc.doc_type === 'SC' && role !== 'admin') {
+  if (isSelfCertificate(doc.doc_type) && role !== 'admin') {
     const res = await scDefaultsFor(supabase, doc.created_by || userId)
     // ข้อมูลเงินเดือนหาย (ถูกลบหลังสร้างร่าง) → คงค่าเดิมใน DB ไว้ ไม่รับของ client
     const src = 'error' in res
@@ -389,6 +389,9 @@ export async function saveDraft(id: string, payload: SaveDraftPayload) {
 
     for (const k of SC_LOCKED_PARTY_KEYS) partyOut[k] = src.party[k] ?? null
     for (const k of SC_LOCKED_META_KEYS) metaOut[k] = src.meta[k] ?? null
+    // รายได้อื่น: ไม่มีแหล่งข้อมูลให้ derive — คงค่าที่ admin กรอกไว้ ไม่รับของ client
+    if (ADMIN_ONLY_META_KEY in dbMeta) metaOut[ADMIN_ONLY_META_KEY] = dbMeta[ADMIN_ONLY_META_KEY]
+    else delete metaOut[ADMIN_ONLY_META_KEY]
   }
 
   const { error: upErr } = await supabase
@@ -548,9 +551,9 @@ export async function duplicateDocument(id: string) {
   if (!doc) return { error: 'ไม่พบเอกสาร' }
   if (!canViewDocument(doc, role, userId)) return { error: 'ไม่มีสิทธิ์เข้าถึงเอกสารนี้' }
 
-  // SC: คัดลอกใบของคนอื่นแล้วส่งขออนุมัติไม่ได้ — non-admin ได้ข้อมูลของตัวเองเสมอ
+  // SC/EC: คัดลอกใบของคนอื่นแล้วส่งขออนุมัติไม่ได้ — non-admin ได้ข้อมูลของตัวเองเสมอ
   let scSeed: Record<string, unknown> = {}
-  if (doc.doc_type === 'SC' && role !== 'admin') {
+  if (isSelfCertificate(doc.doc_type) && role !== 'admin') {
     const res = await scDefaultsFor(supabase, userId)
     if ('error' in res) return { error: res.error }
     const { meta, ...party } = res.defaults

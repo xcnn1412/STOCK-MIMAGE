@@ -10,17 +10,17 @@ import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { cn } from '@/lib/utils'
 import { formatThaiDate } from '@/lib/thai-date'
 import { createDocument, getSalaryCertificateDefaults, type SalaryCertificateDefaults } from '../actions'
-import { DOC_TYPES, type DocBrandRow, type DocTypeCode } from '../doc-types'
+import { DOC_TYPES, isSelfCertificate, type DocBrandRow, type DocTypeCode } from '../doc-types'
 
 interface Props {
   brands: DocBrandRow[]
 }
 
-// กลุ่มประเภทเอกสารบนหน้าเลือก (16 รหัสตาม spec)
+// กลุ่มประเภทเอกสารบนหน้าเลือก (17 รหัส)
 const TYPE_GROUPS: { title: string; codes: DocTypeCode[] }[] = [
   { title: 'การเงิน', codes: ['QT', 'JO', 'IV', 'TX', 'RC', 'CN', 'PO', 'CT'] },
   { title: 'ทั่วไป', codes: ['DN', 'MM', 'EL', 'UP'] },
-  { title: 'บุคคล (HR)', codes: ['JA', 'IA', 'RS', 'SC'] },
+  { title: 'บุคคล (HR)', codes: ['JA', 'IA', 'RS', 'SC', 'EC'] },
 ]
 
 const fmtMoney = (n: number) =>
@@ -32,7 +32,7 @@ export default function NewDocumentView({ brands }: Props) {
   const [docType, setDocType] = useState<DocTypeCode | ''>('')
   const [pending, startTransition] = useTransition()
 
-  // SC: ดูข้อมูลเงินเดือนของตัวเองก่อนสร้าง — ไม่มีก็บอกตั้งแต่หน้านี้ ไม่ต้องไปตันทีหลัง
+  // SC/EC: ดูข้อมูลเงินเดือนของตัวเองก่อนสร้าง — ไม่มีก็บอกตั้งแต่หน้านี้ ไม่ต้องไปตันทีหลัง
   const [sc, setSc] = useState<{ loading: boolean; error?: string; defaults?: SalaryCertificateDefaults }>({ loading: false })
   // ponytail: โหลดตอนกดเลือกประเภท ไม่ใช่ใน useEffect — กันคำตอบเก่ามาทับด้วย seq
   const scSeq = useRef(0)
@@ -40,7 +40,7 @@ export default function NewDocumentView({ brands }: Props) {
   const chooseType = (code: DocTypeCode) => {
     setDocType(code)
     const seq = ++scSeq.current
-    if (code !== 'SC') { setSc({ loading: false }); return }
+    if (!isSelfCertificate(code)) { setSc({ loading: false }); return }
     setSc({ loading: true })
     getSalaryCertificateDefaults().then(res => {
       if (seq !== scSeq.current) return
@@ -50,7 +50,7 @@ export default function NewDocumentView({ brands }: Props) {
 
   const brand = brands.find(b => b.code === brandCode) || null
   const missingTax = !!brand && (!brand.tax_id?.trim() || !brand.address?.trim())
-  const scBlocked = docType === 'SC' && (sc.loading || !!sc.error)
+  const scBlocked = isSelfCertificate(docType) && (sc.loading || !!sc.error)
 
   const handleCreate = () => {
     if (!brandCode || !docType || scBlocked) return
@@ -193,8 +193,8 @@ export default function NewDocumentView({ brands }: Props) {
         </div>
       )}
 
-      {/* ── SC: ข้อมูลที่ระบบจะเติมให้ ────────────────────────────────────── */}
-      {docType === 'SC' && (
+      {/* ── SC/EC: ข้อมูลที่ระบบจะเติมให้ ────────────────────────────────────── */}
+      {isSelfCertificate(docType) && (
         sc.loading ? (
           <div className="flex items-center gap-2 rounded-md border p-3 text-sm text-muted-foreground">
             <Loader2 className="size-4 animate-spin" />
@@ -219,7 +219,7 @@ export default function NewDocumentView({ brands }: Props) {
               <ScRow label="เงินเดือน" value={`${fmtMoney(sc.defaults.meta.base_salary)} บาท/เดือน`} />
               <p className="text-xs text-muted-foreground sm:col-span-2">
                 ข้อมูลชุดนี้มาจากตั้งค่าเงินเดือนและโปรไฟล์ของคุณ แก้ในเอกสารเองไม่ได้ —
-                หากไม่ถูกต้องให้ติดต่อ admin ส่วนที่กรอกเองคือ &ldquo;วัตถุประสงค์&rdquo;
+                หากไม่ถูกต้องให้ติดต่อ admin ส่วนที่กรอกเองคือ {docType === 'EC' ? '“ลักษณะงาน” และ “ใช้ประกอบ”' : '“วัตถุประสงค์”'}
               </p>
             </CardContent>
           </Card>

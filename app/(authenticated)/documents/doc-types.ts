@@ -30,7 +30,7 @@ export const EDITABLE_STATUSES: DocStatus[] = ['draft', 'rejected']
 // ── ประเภทเอกสาร ─────────────────────────────────────────────────────────────
 
 export const DOC_TYPE_CODES = [
-  'QT', 'JO', 'IV', 'TX', 'RC', 'CN', 'PO', 'CT', 'DN', 'MM', 'EL', 'JA', 'IA', 'RS', 'SC', 'UP',
+  'QT', 'JO', 'IV', 'TX', 'RC', 'CN', 'PO', 'CT', 'DN', 'MM', 'EL', 'JA', 'IA', 'RS', 'SC', 'EC', 'UP',
 ] as const
 
 export type DocTypeCode = (typeof DOC_TYPE_CODES)[number]
@@ -423,6 +423,21 @@ export const DOC_TYPES: Record<DocTypeCode, DocTypeDef> = {
       { section: 'วัตถุประสงค์', key: 'purpose', label: { th: 'วัตถุประสงค์', en: 'Purpose' }, type: 'text', required: true, width: 'full', hint: 'เช่น ยื่นขอสินเชื่อกับธนาคาร, ยื่นขอวีซ่า, ใช้เป็นหลักฐานประกอบการสมัครเรียน' },
     ],
   },
+  // หนังสือรับรองการทำงาน — แบบตาราง: ข้อมูลพนักงาน + ตำแหน่งและรายได้ (ข้อมูลชุดเดียวกับ SC)
+  EC: {
+    code: 'EC', label: { th: 'หนังสือรับรองการทำงาน', en: 'Certificate of Employment' },
+    party: 'employee', hasItems: false, hasAmounts: false, requiresApproval: true, counter: 'monthly',
+    refTypes: [],
+    metaFields: [
+      { section: 'ตำแหน่งและรายได้', key: 'start_date', label: { th: 'วันที่เริ่มงาน', en: 'Employment start date' }, type: 'date', required: true, width: 'third' },
+      { section: 'ตำแหน่งและรายได้', key: 'position', label: { th: 'ตำแหน่ง', en: 'Position' }, type: 'text', required: true, width: 'third' },
+      { section: 'ตำแหน่งและรายได้', key: 'department', label: { th: 'แผนก/ฝ่าย', en: 'Department' }, type: 'text', width: 'third' },
+      { section: 'ตำแหน่งและรายได้', key: 'job_description', label: { th: 'ลักษณะงาน', en: 'Job description' }, type: 'text', width: 'full', hint: 'หน้าที่โดยย่อ เช่น ติดตั้งและดูแลตู้ถ่ายภาพในงานอีเวนต์' },
+      { section: 'ตำแหน่งและรายได้', key: 'base_salary', label: { th: 'อัตราเงินเดือน (บาท/เดือน)', en: 'Monthly salary (THB)' }, type: 'number', required: true },
+      { section: 'ตำแหน่งและรายได้', key: 'other_income', label: { th: 'รายได้อื่น (บาท/เดือน)', en: 'Other income (THB/month)' }, type: 'number', hint: 'ถ้ามี — admin เป็นผู้กรอก' },
+      { section: 'วัตถุประสงค์', key: 'purpose', label: { th: 'ใช้ประกอบ', en: 'Purpose' }, type: 'text', required: true, width: 'full', hint: 'เช่น การยื่นขอสินเชื่อกับธนาคาร, การยื่นขอวีซ่า' },
+    ],
+  },
   // เอกสารอัปโหลด — ไฟล์ PDF ที่ทำมาจาก Word/โปรแกรมอื่น เอาเข้าระบบเพื่อขอเลขที่
   // และผ่านการอนุมัติ ระบบประทับหัว/ท้ายกระดาษของแบรนด์ให้ (lib/pdf-stamp.ts)
   // ไฟล์เก็บใน bucket 'doc-files' (private) — meta.file = path, เปิดผ่าน /api/pdf/document/[id] เท่านั้น
@@ -452,7 +467,11 @@ export function stampModeOf(meta: Record<string, unknown> | null | undefined): S
   return (STAMP_MODES as readonly string[]).includes(v) ? (v as StampMode) : STAMP_MODES[0]
 }
 
-// ── SC — ฟิลด์ที่ระบบเป็นคนเติม ไม่ใช่ผู้ขอ ──────────────────────────────────
+// ── SC / EC — ฟิลด์ที่ระบบเป็นคนเติม ไม่ใช่ผู้ขอ ─────────────────────────────
+
+/** หนังสือรับรองที่พนักงานขอให้ตัวเอง — ข้อมูลมาจากโปรไฟล์ + ตั้งค่าเงินเดือน */
+export const isSelfCertificate = (type: string) => type === 'SC' || type === 'EC'
+
 // พนักงานออกหนังสือรับรองเงินเดือนให้ตัวเองได้ แต่ต้องรับรอง "ตัวเลขของบริษัท"
 // ไม่ใช่ตัวเลขที่พิมพ์เอง — สองรายการนี้จึงเป็นแหล่งความจริงเดียวของทั้ง
 // ยามฝั่ง server (actions.ts::saveDraft) และช่องที่ล็อกไว้ในฟอร์ม (document-form.tsx)
@@ -466,6 +485,9 @@ export const SC_LOCKED_PARTY_KEYS = [
 
 /** คีย์ใน meta ของ SC ที่ derive จาก salary_profiles + profiles (นอกนั้น = purpose ผู้ขอกรอกเอง) */
 export const SC_LOCKED_META_KEYS = ['position', 'department', 'start_date', 'base_salary'] as const
+
+/** คีย์ใน meta ที่ไม่มีแหล่งข้อมูลในระบบ — admin เท่านั้นที่กรอกได้ (EC) */
+export const ADMIN_ONLY_META_KEY = 'other_income'
 
 // ── ไฟล์แนบ (UP) + เอกสารส่วนตัว — ยามความปลอดภัย (รายงานข้อ M6) ──────────────
 

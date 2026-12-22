@@ -40,7 +40,7 @@ const ALL = 'all' // Radix Select ห้าม value = '' → ใช้ sentinel
 const TYPE_GROUPS: { label: string; codes: DocTypeCode[] }[] = [
   { label: 'เอกสารการเงิน', codes: ['QT', 'JO', 'IV', 'TX', 'RC', 'CN', 'PO', 'CT'] },
   { label: 'ส่งมอบ/จดหมาย', codes: ['DN', 'MM', 'EL', 'UP'] },
-  { label: 'เอกสารบุคคล', codes: ['JA', 'IA', 'RS', 'SC'] },
+  { label: 'เอกสารบุคคล', codes: ['JA', 'IA', 'RS', 'SC', 'EC'] },
 ]
 
 const STATUS_CHIPS: DocStatus[] = [

@@ -18,11 +18,12 @@ export interface PdpaText {
 }
 
 /** สีประจำแบบฟอร์ม (ตามกระดาษ) */
-export const HR_THEME: Record<'JA' | 'IA' | 'RS' | 'SC', string> = {
+export const HR_THEME: Record<'JA' | 'IA' | 'RS' | 'SC' | 'EC', string> = {
   JA: '#1f4e5f',
   IA: '#9b1c1c',
   RS: '#9b1c1c',
   SC: '#1f4e5f',
+  EC: '#9b1c1c',
 }
 
 const SHARED_RIGHTS =
