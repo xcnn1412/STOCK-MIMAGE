@@ -322,13 +322,11 @@ function makeField(def: DocTypeDef, meta: Record<string, unknown>) {
 // ============================================================================
 
 function FormHeader({
-  data, color, right, legalLine,
+  data, color, right,
 }: {
   data: DocumentPdfData
   color: string
   right: 'photo' | 'docno'
-  /** พิมพ์เลขทะเบียนนิติบุคคล + โทร. แทนชื่อภาษาอังกฤษ (EC) */
-  legalLine?: boolean
 }) {
   const { doc, brand } = data
   return (
@@ -338,11 +336,7 @@ function FormHeader({
         {brand?.logo_url ? <Image style={s.logo} src={brand.logo_url} /> : null}
         <Text style={[s.brandName, { color }]}>{companyName(brand?.name_th || '')}</Text>
         {brand?.address ? <Text style={s.brandLine}>{brand.address}</Text> : null}
-        {legalLine ? (
-          <Text style={s.brandLine}>
-            {[brand?.tax_id && `เลขทะเบียนนิติบุคคล ${brand.tax_id}`, brand?.phone && `โทร. ${brand.phone}`].filter(Boolean).join('  ')}
-          </Text>
-        ) : brand?.name_en ? <Text style={s.brandLine}>{brand.name_en.toUpperCase()}</Text> : null}
+        {brand?.name_en ? <Text style={s.brandLine}>{brand.name_en.toUpperCase()}</Text> : null}
       </View>
       {right === 'photo' ? (
         <View style={s.photoBox}>
@@ -949,7 +943,7 @@ export function EmploymentCertificatePDF(data: DocumentPdfData) {
     <Document>
       <Page size="A4" style={s.page}>
         <Chrome doc={doc} />
-        <FormHeader data={data} color={color} right="docno" legalLine />
+        <FormHeader data={data} color={color} right="docno" />
         <View style={[s.thickRule, { borderBottomColor: color }]} />
 
         <Text style={[s.title, { color }]}>{def.label.th}</Text>
