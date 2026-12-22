@@ -69,6 +69,7 @@ interface Props {
   duties: DutyInput[]
   defaultStart: string
   defaultEnd: string
+  initialError?: string
   isAdmin: boolean
   currentUserId: string
 }
@@ -126,7 +127,7 @@ function getCheckinHour(checkedInAt: string): number {
 
 // ─── Main Component ────────────────────────────────────────
 
-export default function CheckinReportView({ initialRecords, staff, allEvents, duties, defaultStart, defaultEnd, isAdmin, currentUserId }: Props) {
+export default function CheckinReportView({ initialRecords, staff, allEvents, duties, defaultStart, defaultEnd, initialError, isAdmin, currentUserId }: Props) {
   const router = useRouter()
   const [records, setRecords] = useState<CheckinRecord[]>(initialRecords)
   const [editingCheckin, setEditingCheckin] = useState<CheckinRecord | null>(null)
@@ -153,6 +154,7 @@ export default function CheckinReportView({ initialRecords, staff, allEvents, du
   const [startDate, setStartDate] = useState(defaultStart)
   const [endDate, setEndDate] = useState(defaultEnd)
   const [loading, setLoading] = useState(false)
+  const [loadError, setLoadError] = useState(initialError ?? '')
   const [staffFilter, setStaffFilter] = useState<string>('all')
   const [typeFilter, setTypeFilter] = useState<string>('all')
   const [unlinkedOnly, setUnlinkedOnly] = useState(false)
@@ -197,17 +199,20 @@ export default function CheckinReportView({ initialRecords, staff, allEvents, du
     setLoading(true)
     try {
       const data = await getCheckinReportData(startDate, endDate)
+      const failed = 'error' in data ? data.error : undefined
+      setLoadError(failed ?? '')
+      // โหลดไม่สำเร็จ = ล้างของช่วงเดิมด้วย ไม่งั้นตัวเลข/Excel จะเป็นของช่วงวันที่อื่น
       setRecords(data.records as unknown as CheckinRecord[])
     } catch (e) {
       console.error(e)
+      setLoadError('เชื่อมต่อไม่สำเร็จ กรุณาลองใหม่')
+      setRecords([])
     }
     setLoading(false)
   }, [startDate, endDate])
 
-  const refreshRecords = useCallback(async () => {
-    const data = await getCheckinReportData(startDate, endDate)
-    setRecords(data.records as unknown as CheckinRecord[])
-  }, [startDate, endDate])
+  // ใช้หลังบันทึกสำเร็จ — โหลดซ้ำด้วยกติกาเดียวกัน (รวมการแจ้งเมื่ออ่านไม่ได้)
+  const refreshRecords = handleDateChange
 
   async function handleBackfill() {
     if (!confirm('ระบบจะค้นหาอีเวนต์ที่ปิดงานในวันเดียวกันกับ check-in ที่ไม่มีอีเวนต์ — เฉพาะที่จับคู่ได้แบบไม่กำกวมจะถูก link อัตโนมัติ ดำเนินการต่อ?')) return
@@ -478,12 +483,18 @@ export default function CheckinReportView({ initialRecords, staff, allEvents, du
               <Wand2 className="h-4 w-4" /> {backfilling ? 'กำลังค้นหา...' : 'Link อีเวนต์ย้อนหลัง'}
             </button>
           )}
-          <button onClick={exportExcel}
-            className="flex items-center gap-2 px-4 py-2.5 rounded-xl bg-zinc-900 dark:bg-white text-white dark:text-zinc-900 text-sm font-semibold hover:bg-zinc-800 dark:hover:bg-zinc-100 transition-colors shadow-sm active:scale-[0.98]">
+          <button onClick={exportExcel} disabled={loading || !!loadError}
+            className="disabled:opacity-40 flex items-center gap-2 px-4 py-2.5 rounded-xl bg-zinc-900 dark:bg-white text-white dark:text-zinc-900 text-sm font-semibold hover:bg-zinc-800 dark:hover:bg-zinc-100 transition-colors shadow-sm active:scale-[0.98]">
             <Download className="h-4 w-4" /> Export Excel
           </button>
         </div>
       </div>
+
+      {loadError && (
+        <div role="alert" className="flex items-center gap-2.5 text-sm text-red-600 dark:text-red-400 bg-red-50 dark:bg-red-950/20 rounded-xl px-4 py-3 border border-red-100 dark:border-red-900/30">
+          <AlertCircle className="h-4 w-4 shrink-0" /> {loadError}
+        </div>
+      )}
 
       {/* Backfill Result Banner */}
       {backfillResult && (

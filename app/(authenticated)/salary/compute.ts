@@ -47,6 +47,8 @@ export interface CheckinInput {
   out_of_province: boolean
   /** สลิปที่จ่ายเช็คอินนี้ไปแล้ว (null/undefined = ยังไม่ถูกจ่าย) */
   paid_slip_id?: string | null
+  /** ระบบปิดรอบให้เพราะลืมเช็คเอาต์ (isAutoClosed) — checked_out_at ถูกตัดเป็น null แล้ว */
+  auto_closed?: boolean
 }
 
 export interface DutyInput {
@@ -348,7 +350,17 @@ export interface PreviewCheckin {
   paid_slip_id?: string | null
 }
 
-/** แถวเช็คอิน → input ของเครื่องคำนวณ (รวมกติกา ref-tag) */
+/**
+ * รอบที่ระบบปิดให้เพราะลืมเช็คเอาต์ (quickCheckoutStale / ปิดรอบค้างเกิน 7 วัน ใน check-in/actions.ts)
+ * = มีป้าย [Auto] ใน note และเวลาออกยังเป็น 23:59:59 เวลาไทยพอดี
+ * แอดมินใส่เวลาจริง (HH:mm:00) หรือเวลาออกมาจากตารางอีเวนต์ = ไม่เข้าเงื่อนไข จึงคิด OT ตามปกติ
+ */
+export function isAutoClosed(c: { note: string | null; checked_out_at: string | null }): boolean {
+  if (!c.checked_out_at || !c.note?.includes('[Auto]')) return false
+  return new Date(Date.parse(c.checked_out_at) + BANGKOK_OFFSET).toISOString().slice(11, 19) === '23:59:59'
+}
+
+/** แถวเช็คอิน → input ของเครื่องคำนวณ (รวมกติกา ref-tag และรอบที่ระบบปิดให้) */
 export function toCheckinInput(c: PreviewCheckin): CheckinInput {
   let event_id = c.event_id
   let event_name = c.event_name ?? null
@@ -362,11 +374,15 @@ export function toCheckinInput(c: PreviewCheckin): CheckinInput {
     }
   }
 
+  const auto_closed = isAutoClosed(c)
+
   return {
     id: c.id,
     check_type: c.check_type,
     checked_in_at: c.checked_in_at,
-    checked_out_at: c.checked_out_at,
+    // 23:59 ที่ระบบเติมให้ไม่ใช่เวลาทำงานจริง — ห้ามเอาไปคิด OT
+    checked_out_at: auto_closed ? null : c.checked_out_at,
+    auto_closed,
     event_id,
     event_name,
     duties: Array.isArray(c.duties) ? c.duties : [],
@@ -527,7 +543,9 @@ export function computeSlip(input: ComputeInput): ComputeResult {
     if (!c.checked_out_at) {
       warnings.push({
         code: 'no_checkout', date, checkin_id: c.id,
-        message: `เช็คอินวันที่ ${date} ยังไม่มีเวลาออก — ไม่คิด OT ให้`,
+        message: c.auto_closed
+          ? `เช็คอินวันที่ ${date} ลืมเช็คเอาต์ ระบบปิดรอบให้ที่ 23:59 — ไม่คิด OT จนกว่าจะใส่เวลาออกจริง`
+          : `เช็คอินวันที่ ${date} ยังไม่มีเวลาออก — ไม่คิด OT ให้`,
       })
       continue
     }

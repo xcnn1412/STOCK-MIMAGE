@@ -38,11 +38,13 @@ const db: Record<string, Row[]> = {
 
 type Op = [string, string, unknown]
 type Res = { data: unknown; error: { message: string } | null }
+let failTable: string | null = null
 class Query implements PromiseLike<Res> {
   private action: 'select' | 'insert' | 'update' | 'delete' = 'select'
   private payload: Row | Row[] | null = null
   private ops: Op[] = []
   private one: 'single' | 'maybeSingle' | null = null
+  private window: [number, number] | null = null
   constructor(private table: string) {}
   select() { return this }
   insert(rows: Row | Row[]) { this.action = 'insert'; this.payload = rows; return this }
@@ -57,6 +59,8 @@ class Query implements PromiseLike<Res> {
   or() { throw new Error('ห้ามใช้ .or() ในโค้ดอ่านใหม่') }
   order() { return this }
   limit() { return this }
+  not(c: string) { this.ops.push(['not', c, null]); return this }
+  range(from: number, to: number) { this.window = [from, to]; return this }
   single() { this.one = 'single'; return this }
   maybeSingle() { this.one = 'maybeSingle'; return this }
   private match(r: Row) {
@@ -67,25 +71,29 @@ class Query implements PromiseLike<Res> {
       if (op === 'gte') return String(x) >= String(v)
       if (op === 'lte') return String(x) <= String(v)
       if (op === 'lt') return String(x) < String(v)
+      if (op === 'not') return x != null
       if (op === 'is') return v === null ? x == null : x === v
       return true
     })
   }
   private run(): Res {
+    if (this.table === failTable) return { data: null, error: { message: 'อ่านไม่ได้ (จำลอง)' } }
     const rows = (db[this.table] ||= [])
     if (this.action === 'insert') {
       for (const r of [this.payload].flat() as Row[]) rows.push({ id: `${this.table}-${rows.length + 1}`, ...r })
       return { data: null, error: null }
     }
     const hits = rows.filter(r => this.match(r))
-    if (this.action === 'update') { for (const r of hits) Object.assign(r, this.payload); return { data: null, error: null } }
+    if (this.action === 'update') { for (const r of hits) Object.assign(r, this.payload); return { data: hits, error: null } }
     if (this.action === 'delete') { db[this.table] = rows.filter(r => !hits.includes(r)); return { data: null, error: null } }
     const out = hits.map(r => JSON.parse(JSON.stringify(r)) as Row)
     if (this.one) {
       if (out.length !== 1 && this.one === 'single') return { data: null, error: { message: 'no rows' } }
       return { data: out[0] ?? null, error: null }
     }
-    return { data: out, error: null }
+    // PostgREST ตัดที่ 1,000 แถวเสมอ
+    const [from, to] = this.window ?? [0, 999]
+    return { data: out.slice(from, Math.min(to + 1, from + 1000)), error: null }
   }
   then<A, B>(ok?: ((v: Res) => A | PromiseLike<A>) | null, fail?: ((e: unknown) => B | PromiseLike<B>) | null) {
     return Promise.resolve().then(() => this.run()).then(ok, fail)
@@ -242,6 +250,90 @@ async function main() {
   const asAdmin = await checkin.getTodayCheckins() as Row[]
   assert.equal(asAdmin.find(r => r.id === 'c-other')!.photo_url, 'https://x/other.jpg', 'แอดมินเห็นครบ')
   pass('ฟังก์ชันอ่าน: ไม่ล็อกอิน = ว่าง · พนักงานไม่ได้พิกัด/รูปของคนอื่น (ของตัวเองครบ) · แอดมินเห็นครบ')
+
+  // ── 5b. งานที่ยังไม่จัดทีมต้องเลือกได้ (v1.75.1) ─────────────────────────────
+  const today = new Date(Date.now() + 7 * 3600_000).toISOString().slice(0, 10)
+  for (const e of db.events) Object.assign(e, { event_date: today, status: 'upcoming' })
+  const eventIds = async () => ((await checkin.getTodayEvents()) as Row[]).map(e => [e.id, e.no_team])
+  loginAs(STAFF)
+  assert.deepEqual(await eventIds(), [['ev-open', true]], 'พนักงานนอกทีม: เห็นเฉพาะงานที่ยังไม่จัดทีม')
+  loginAs(OTHER)
+  assert.deepEqual(await eventIds(), [['ev-team', false], ['ev-open', true]])
+  loginAs(ADMIN)
+  assert.equal((await eventIds()).length, 2)
+  failTable = 'event_staff'
+  loginAs(STAFF)
+  assert.deepEqual(await eventIds(), [], 'อ่านทีมไม่ได้ = ห้ามเดาว่ายังไม่จัดทีม')
+  failTable = null
+  pass('getTodayEvents: งานที่ยังไม่จัดทีมขึ้นพร้อมป้าย · งานของทีมอื่นไม่ขึ้น')
+
+  // ── 5c. ยกเลิกเช็คเอาต์ ──────────────────────────────────────────────────────
+  const ago = (min: number) => new Date(Date.now() - min * 60_000).toISOString()
+  const put = (id: string, over: Row) => db.staff_checkins.push({ id, user_id: STAFF, check_type: 'remote', event_id: null, note: null, duties: [], paid_slip_id: null, checked_in_at: ago(300), checked_out_at: ago(4), ...over })
+  put('u-ok', {}); put('u-late', { checked_out_at: ago(6) }); put('u-paid', { paid_slip_id: 's' })
+  put('u-dup', { check_type: 'office' }) // STAFF มีรอบ office เปิดอยู่ (c-mine2)
+  put('u-other', { user_id: OTHER })
+  assert.match((await checkin.undoCheckout('u-late')).error!, /เกิน 5 นาที/)
+  assert.equal((await checkin.undoCheckout('u-paid')).error, PAID)
+  assert.match((await checkin.undoCheckout('u-dup')).error!, /เริ่มรอบใหม่/)
+  assert.equal((await checkin.undoCheckout('u-other')).error, 'ไม่พบ record')
+  assert.deepEqual(await checkin.undoCheckout('u-ok'), { success: true })
+  assert.equal(row('u-ok')!.checked_out_at, null)
+  for (const id of ['u-late', 'u-paid', 'u-dup', 'u-other']) assert.ok(row(id)!.checked_out_at, `${id} ต้องไม่ถูกแตะ`)
+  pass('undoCheckout: นาทีที่ 4 ได้ · นาทีที่ 6 / คิดสลิปแล้ว / มีรอบใหม่ / ของคนอื่น ไม่ได้')
+
+  // ── 5d. แอดมินลงย้อนหลัง + แก้รอบที่ระบบปิดให้ ───────────────────────────────
+  loginAs(ADMIN)
+  const form = (o: Record<string, string>) => { const fd = new FormData(); for (const [k, v] of Object.entries(o)) fd.set(k, v); return fd }
+  const retro = { target_user_id: OTHER, check_type: 'office', checkin_date: '2026-12-10', checkin_time: '18:00', checkout_time: '02:00' }
+  const before = db.staff_checkins.length
+  assert.equal((await checkin.adminCheckIn(form(retro))).error, 'เวลาออกต้องหลังเวลาเข้า')
+  assert.equal((await checkin.adminCheckIn(form({ ...retro, checkin_date: '2026-12-10T00:00:00+00:00' }))).error, 'วันที่/เวลาเข้าไม่ถูกต้อง')
+  assert.equal((await checkin.adminCheckIn(form({ ...retro, check_type: 'party' }))).error, 'ประเภทเช็คอินไม่ถูกต้อง')
+  assert.equal(db.staff_checkins.length, before)
+  assert.deepEqual(await checkin.adminCheckIn(form({ ...retro, checkout_date: '2026-12-11' })), { success: true })
+  assert.equal(db.staff_checkins.at(-1)!.checked_out_at, '2026-12-10T19:00:00.000Z')
+
+  put('auto', { user_id: OTHER, check_type: 'office', checked_in_at: '2026-12-10T02:00:00+00:00', checked_out_at: '2026-12-10T16:59:59+00:00', note: '[Auto] ตัด end-of-day' })
+  const same = { checkin_id: 'auto', checkin_date: '2026-12-10', checkin_time: '09:00', checkout_date: '2026-12-10', checkout_time: '23:59', province: 'ชลบุรี' }
+  assert.deepEqual(await checkin.adminEditCheckin(form(same)), { success: true })
+  assert.equal(row('auto')!.province, 'ชลบุรี')
+  assert.equal(row('auto')!.checked_out_at, '2026-12-10T16:59:59+00:00', 'แก้แค่จังหวัด = เวลาออกที่ระบบปิดให้ต้องคงเดิม')
+  assert.deepEqual(await checkin.adminEditCheckin(form({ ...same, checkout_time: '20:00' })), { success: true })
+  assert.equal(row('auto')!.checked_out_at, '2026-12-10T13:00:00.000Z')
+  pass('แอดมิน: ลงย้อนหลังข้ามคืนได้ · วันที่ผิดได้ข้อความ · แก้อย่างอื่นไม่ทำให้รอบที่ระบบปิดกลายเป็นเวลาจริง')
+
+  // ── 5e. รายงานเกิน 1,000 แถว ─────────────────────────────────────────────────
+  for (let i = 0; i < 2500; i++) put(`big-${i}`, { user_id: i % 2 ? STAFF : OTHER, check_type: 'onsite', event_id: `e-${i % 250}`, checked_in_at: '2025-01-15T03:00:00.000Z', checked_out_at: null })
+  for (let i = 0; i < 250; i++) db.event_staff.push({ event_id: `e-${i}`, user_id: i % 2 ? STAFF : OTHER, role: 'r' })
+  const report = await checkin.getCheckinReportData('2025-01-01', '2025-01-31')
+  assert.equal(report.records.length, 2500)
+  assert.equal(new Set(report.records.map(r => r.id)).size, 2500, 'ห้ามซ้ำ')
+  assert.ok(report.records.every(r => r.assigned_roles.length === 1), 'บทบาทครบทุกอีเวนต์ (250 งาน = หลายชุด)')
+  failTable = 'event_staff'
+  const realError = console.error
+  console.error = () => {}
+  const failed = await checkin.getCheckinReportData('2025-01-01', '2025-01-31')
+  console.error = realError
+  failTable = null
+  assert.equal(failed.records.length, 0)
+  assert.ok('error' in failed && failed.error, 'อ่านไม่ได้ต้องมีข้อความ')
+  loginAs(STAFF)
+  const mineOnly = await checkin.getCheckinReportData('2025-01-01', '2025-01-31')
+  assert.equal(mineOnly.records.length, 1250)
+  assert.ok(mineOnly.records.every(r => r.user_id === STAFF))
+  pass('getCheckinReportData: 2,500 แถวครบไม่ซ้ำ · อ่านพลาดมี error · พนักงานเห็นเฉพาะของตัวเอง')
+
+  // backfill: ใบเบิกเก่าเป็นหลักฐาน 1,500 แถว
+  loginAs(ADMIN)
+  db.staff_checkins = db.staff_checkins.filter(r => !String(r.id).startsWith('big-'))
+  for (const r of db.staff_checkins) if (!r.event_id && r.check_type === 'onsite') r.event_id = 'x'
+  db.expense_claims = []
+  db.job_cost_events.push({ id: 'jce', event_name: 'งาน', source_event_id: 'ev-open' })
+  for (let i = 0; i < 1500; i++) { put(`bf-${i}`, { check_type: 'onsite' }); db.expense_claims.push({ id: `x-${i}`, from_checkin_id: `bf-${i}`, job_event_id: 'jce' }) }
+  assert.equal((await checkin.backfillCheckinEvents()).fixedByExpense, 1500)
+  assert.ok(db.staff_checkins.filter(r => String(r.id).startsWith('bf-')).every(r => r.event_id === 'ev-open'))
+  pass('backfillCheckinEvents: ผูกครบ 1,500 รายการ')
 
   // ── 6. static ──────────────────────────────────────────────────────────────
   const ROOT = join(__dirname, '..')
