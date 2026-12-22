@@ -3,7 +3,7 @@
 // บรรทัดสุดท้ายของผลลัพธ์ต้องเป็น "compute-event-schedule: ผ่านทั้งหมด"
 
 import assert from 'node:assert/strict'
-import { applyEventSchedule, computeSlip, type CheckinInput } from './compute'
+import { applyEventSchedule, computeSlip, isAutoClosed, toCheckinInput, type CheckinInput, type PreviewCheckin } from './compute'
 
 const base: CheckinInput = {
   id: '00000000-0000-4000-8000-000000000001',
@@ -73,5 +73,34 @@ assert.equal(ot.hours, 2)
 assert.equal(ot.computed_amount, 200)
 assert.ok(r.lines.some(l => l.kind === 'site' && l.date === '2026-10-06'), 'ต้องมีบรรทัดหน้างานวันที่ 2026-10-06')
 assert.equal(r.warnings.some(w => w.code === 'no_checkout'), false, 'ไม่ควรมีคำเตือน no_checkout')
+
+// (h) รอบที่ระบบปิดให้ (ลืมเช็คเอาต์) — 23:59:59 + ป้าย [Auto] ห้ามกลายเป็น OT
+const office: PreviewCheckin = {
+  id: 'auto-1', check_type: 'office', checked_in_at: '2026-10-07T02:00:00Z', checked_out_at: '2026-10-07T16:59:59Z',
+  event_id: null, duties: [], out_of_province: false, note: 'ลืม · [Auto] ตัด end-of-day',
+}
+const slipOf = (c: PreviewCheckin, eventTimes?: typeof ev) => computeSlip({
+  profile: { employment_type: 'fulltime', base_salary: 0, work_start: '09:00', work_end: '18:00', ot_rate: 100 },
+  checkins: [toCheckinInput(applyEventSchedule(c, eventTimes))],
+  duties: [], oopRate: 0, periodStart: '2026-10-01', periodEnd: '2026-10-31', runKind: 'monthly',
+})
+const otHours = (s: ReturnType<typeof slipOf>) => s.lines.filter(l => l.kind === 'ot').reduce((n, l) => n + (l.hours ?? 0), 0)
+for (const note of ['[Auto] ตัด end-of-day', '[Auto] orphaned >7d']) {
+  const s = slipOf({ ...office, note })
+  assert.equal(otHours(s), 0, `${note}: ต้องไม่มี OT`)
+  assert.match(s.warnings.find(w => w.code === 'no_checkout')?.message ?? '', /ระบบปิดรอบให้/)
+}
+// PostgREST คืน '+00:00' ก็ต้องจับได้
+assert.equal(isAutoClosed({ note: '[Auto] x', checked_out_at: '2026-10-07T16:59:59+00:00' }), true)
+// แอดมินใส่เวลาจริง 20:00 → 2 ชม. แม้ป้ายยังอยู่ใน note
+const fixed = slipOf({ ...office, checked_out_at: '2026-10-07T13:00:00Z' })
+assert.equal(otHours(fixed), 2)
+assert.equal(fixed.warnings.length, 0)
+// เช็คเอาต์เองจริงตอน 23:59 (ไม่มีป้าย) ยังได้ OT ตามเดิม
+assert.equal(otHours(slipOf({ ...office, note: null })), 5.5)
+// หน้างานที่อีเวนต์มีเวลาจบ → คิดตามตารางอีเวนต์ · ไม่มีเวลาจบ → ไม่คิด OT
+const onsiteAuto: PreviewCheckin = { ...office, check_type: 'onsite', event_id: 'ev' }
+assert.equal(otHours(slipOf(onsiteAuto, { ...ev, event_date: '2026-10-07' })), 2)
+assert.equal(otHours(slipOf(onsiteAuto, { ...ev, event_date: '2026-10-07', event_end_time: null as unknown as string })), 0)
 
 console.log('compute-event-schedule: ผ่านทั้งหมด')

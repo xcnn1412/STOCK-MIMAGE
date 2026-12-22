@@ -41,6 +41,7 @@ export default async function CheckinReportPage() {
       duties={duties}
       defaultStart={startDate}
       defaultEnd={endDate}
+      initialError={'error' in data ? data.error : undefined}
       isAdmin={isAdmin}
       currentUserId={userId}
     />

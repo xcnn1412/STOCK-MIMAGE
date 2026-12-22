@@ -11,8 +11,9 @@ import {
 import { checkIn, checkOut, adminCheckIn, undoCheckout, quickCheckoutStale, adminDeleteCheckin, adminEditCheckin, updateMyCheckinLocation } from './actions'
 import LeaveSection from './leave-section'
 import type { LeaveRecord } from './leave-actions'
-import { hhmm, type DutyInput } from '../salary/compute'
+import { hhmm, shiftDay, type DutyInput } from '../salary/compute'
 import { THAI_PROVINCES } from '@/lib/thai-address'
+import { retroSchedule, runAction, undoableCheckouts } from './checkin-client'
 import EventSelectCombobox from '../finance/new/event-select-combobox'
 import Link from 'next/link'
 import { appFileUrl } from '@/lib/file-url'
@@ -78,6 +79,7 @@ interface CheckinRecord {
   province?: string | null
   district?: string | null
   out_of_province?: boolean | null
+  paid_slip_id?: string | null
   profiles?: { id: string; full_name: string; nickname: string | null } | null
   events?: { id: string; name: string } | null
 }
@@ -139,6 +141,8 @@ interface TodayEvent {
   event_time: string | null
   event_end_time: string | null
   assigned_roles?: { role: string; label: string; color: string }[]
+  /** ยังไม่มีใครถูกจัดเข้าทีมของงานนี้ */
+  no_team?: boolean
 }
 
 interface JobEventOption {
@@ -217,7 +221,10 @@ export default function CheckInView({
   })()
   const [checkType, setCheckType] = useState<'office' | 'onsite' | 'remote'>(initialCheckType)
   // Auto-pick the only event when there's exactly one today — saves a tap.
-  const [eventId, setEventId] = useState(todayEvents.length === 1 ? todayEvents[0].id : '')
+  // งานที่ยังไม่จัดทีมไม่เลือกให้เอง — ไม่รู้ว่าเป็นงานของเราหรือเปล่า
+  const teamedEvents = todayEvents.filter(e => !e.no_team)
+  const autoEventId = teamedEvents.length === 1 ? teamedEvents[0].id : ''
+  const [eventId, setEventId] = useState(autoEventId)
   const [note, setNote] = useState('')
   // หน้าที่หน้างานของรอบที่กำลังจะเช็คอิน (บังคับ ≥ 1 เมื่อ onsite)
   // null = ผู้ใช้ยังไม่แตะ → ใช้ค่า default ที่คำนวณจากอีเวนต์ที่เลือก (ดู dutiesDefault)
@@ -266,6 +273,8 @@ export default function CheckInView({
   const [adminTime, setAdminTime] = useState('09:00')
   const [adminNote, setAdminNote] = useState('')
   const [adminCheckoutTime, setAdminCheckoutTime] = useState('')
+  // '' = วันเดียวกับวันที่เข้า
+  const [adminCheckoutDate, setAdminCheckoutDate] = useState('')
   const [adminDuties, setAdminDuties] = useState<string[]>([])
   const [adminProvince, setAdminProvince] = useState('')
   const [adminDistrict, setAdminDistrict] = useState('')
@@ -301,10 +310,10 @@ export default function CheckInView({
   // When the user picks onsite and there's exactly one event today, auto-pick
   // it. Re-runs if the user clears `eventId` and the form returns to onsite.
   useEffect(() => {
-    if (checkType === 'onsite' && todayEvents.length === 1 && !eventId) {
-      setEventId(todayEvents[0].id)
+    if (checkType === 'onsite' && autoEventId && !eventId) {
+      setEventId(autoEventId)
     }
-  }, [checkType, todayEvents, eventId])
+  }, [checkType, autoEventId, eventId])
 
   // Default หน้าที่: ติ๊ก "ออกงานสตาฟ" ให้เองเมื่ออีเวนต์ที่เลือกมีบทบาทของเราอยู่แล้ว
   // คิดตอน render (ไม่ใช่ effect) — พอผู้ใช้แตะเองครั้งแรก selectedDuties จะไม่เป็น null
@@ -410,7 +419,7 @@ export default function CheckInView({
     if (gps) { fd.set('latitude', String(gps.lat)); fd.set('longitude', String(gps.lng)); fd.set('accuracy', String(gps.accuracy)) }
     if (note) fd.set('note', note)
     if (photoBase64) fd.set('photo', photoBase64)
-    const result = await checkIn(fd)
+    const result = await runAction(() => checkIn(fd))
     if (result.error) setError(result.error)
     else { setSuccess('Check-in สำเร็จ!'); setPhotoPreview(null); setPhotoBase64(null); setSelectedDuties(null); router.refresh() }
     setLoading(false)
@@ -421,7 +430,7 @@ export default function CheckInView({
 
   async function handleAdminDelete(id: string, name: string) {
     if (!confirm(`ลบ Check-in ของ "${name}"?\nจะไม่สามารถกู้คืนได้`)) return
-    const result = await adminDeleteCheckin(id)
+    const result = await runAction(() => adminDeleteCheckin(id))
     if (result.error) alert(result.error)
     else router.refresh()
   }
@@ -431,9 +440,20 @@ export default function CheckInView({
     const fd = new FormData()
     fd.set('checkin_id', id)
     fd.set('clear_checkout', 'true')
-    const result = await adminEditCheckin(fd)
+    const result = await runAction(() => adminEditCheckin(fd))
     if (result.error) alert(result.error)
     else router.refresh()
+  }
+
+  // ยกเลิกเช็คเอาต์ที่เพิ่งกด (ภายใน 5 นาที)
+  const [undoingId, setUndoingId] = useState<string | null>(null)
+  const [undoError, setUndoError] = useState('')
+  async function handleUndoCheckout(id: string) {
+    setUndoingId(id); setUndoError('')
+    const result = await runAction(() => undoCheckout(id))
+    if (result.error) setUndoError(result.error)
+    else router.refresh()
+    setUndoingId(null)
   }
 
   async function handleAdminCheckIn() {
@@ -450,13 +470,16 @@ export default function CheckInView({
     }
     fd.set('checkin_date', adminDate)
     fd.set('checkin_time', adminTime)
-    if (adminCheckoutTime) fd.set('checkout_time', adminCheckoutTime)
+    if (adminCheckoutTime) {
+      fd.set('checkout_time', adminCheckoutTime)
+      fd.set('checkout_date', adminCheckoutDate || adminDate)
+    }
     if (adminNote) fd.set('note', adminNote)
-    const result = await adminCheckIn(fd)
+    const result = await runAction(() => adminCheckIn(fd))
     if (result.error) setAdminError(result.error)
     else {
       setAdminSuccess('สร้าง Check-in สำเร็จ!')
-      setAdminTargetUser(''); setAdminDate(''); setAdminNote(''); setAdminCheckoutTime('')
+      setAdminTargetUser(''); setAdminDate(''); setAdminNote(''); setAdminCheckoutTime(''); setAdminCheckoutDate('')
       setAdminDuties([]); setAdminProvince(''); setAdminDistrict(''); setAdminOutOfProvince(false)
       router.refresh()
     }
@@ -464,7 +487,7 @@ export default function CheckInView({
   }
 
   async function handleSaveLocation(checkinId: string, province: string, district: string) {
-    const result = await updateMyCheckinLocation(checkinId, province || null, district || null)
+    const result = await runAction(() => updateMyCheckinLocation(checkinId, province || null, district || null))
     if (result.error) { alert(result.error); return }
     setEditingLocation(null)
     router.refresh()
@@ -482,6 +505,7 @@ export default function CheckInView({
   // Sticky banner trigger — derived once per render from the ticking clock so
   // the user can't miss a session that crossed midnight without checking out.
   const nowMs = currentTime.getTime()
+  const undoable = undoableCheckouts(myHistory, activeTypes, nowMs)
   const firstStaleSession = myActiveCheckins.find(s => isSessionStale(s.checked_in_at, nowMs))
 
   return (
@@ -578,6 +602,24 @@ export default function CheckInView({
         </div>
       )}
 
+      {/* ══════════════ UNDO CHECK-OUT (5 นาทีหลังกด) ══════════════ */}
+      {(undoable.length > 0 || undoError) && (
+        <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 px-4 py-3 space-y-2">
+          {undoable.map(c => (
+            <div key={c.id} className="flex items-center justify-between gap-3">
+              <span className="text-xs text-zinc-600 dark:text-zinc-300 min-w-0 truncate">
+                เช็คเอาต์{CHECK_TYPES.find(t => t.key === c.check_type)?.label} {formatTime(c.checked_out_at!)} แล้ว
+              </span>
+              <button type="button" onClick={() => handleUndoCheckout(c.id)} disabled={undoingId !== null}
+                className="shrink-0 flex items-center gap-1.5 min-h-10 px-3 rounded-lg border border-zinc-200 dark:border-zinc-700 text-xs font-semibold text-zinc-700 dark:text-zinc-200 hover:bg-zinc-50 dark:hover:bg-zinc-800 disabled:opacity-40 transition-colors">
+                <Undo2 className="h-3.5 w-3.5" /> {undoingId === c.id ? 'กำลังยกเลิก...' : 'ยกเลิก Check-out'}
+              </button>
+            </div>
+          ))}
+          {undoError && <p role="alert" className="text-xs text-red-600 dark:text-red-400">{undoError}</p>}
+        </div>
+      )}
+
       {/* ══════════════ COMPLETED ROUNDS — collapsible footer above form ══════════════ */}
       {myTodayCheckins.filter(c => c.checked_out_at).length > 0 && (
         <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50/40 dark:bg-zinc-900/40 px-4 py-2.5">
@@ -654,7 +696,7 @@ export default function CheckInView({
                   className="w-full px-4 py-3 border border-zinc-200 dark:border-zinc-700 rounded-xl bg-zinc-50 dark:bg-zinc-800 text-sm focus:border-zinc-400 dark:focus:border-zinc-500 focus:ring-2 focus:ring-zinc-200 dark:focus:ring-zinc-700 outline-none transition-all">
                   <option value="">— เลือกอีเวนต์ —</option>
                   {todayEvents.map(ev => (
-                    <option key={ev.id} value={ev.id}>{ev.name}{ev.event_time ? ` · ${eventRange(ev)}` : ''} {ev.location ? `· ${ev.location}` : ''}</option>
+                    <option key={ev.id} value={ev.id}>{ev.no_team ? '[ยังไม่จัดทีม] ' : ''}{ev.name}{ev.event_time ? ` · ${eventRange(ev)}` : ''} {ev.location ? `· ${ev.location}` : ''}</option>
                   ))}
                 </select>
                 {(() => {
@@ -886,15 +928,25 @@ export default function CheckInView({
               </div>
 
               {/* Date + Time */}
-              <div className="grid grid-cols-3 gap-3">
+              <div className="grid grid-cols-2 gap-3">
                 <div className="space-y-1.5">
-                  <label className="text-sm font-semibold text-zinc-600 dark:text-zinc-400">วันที่ <span className="text-red-500">*</span></label>
-                  <input type="date" value={adminDate} onChange={e => setAdminDate(e.target.value)}
+                  <label className="text-sm font-semibold text-zinc-600 dark:text-zinc-400">วันที่เข้า <span className="text-red-500">*</span></label>
+                  <input type="date" value={adminDate} onChange={e => {
+                    const next = e.target.value
+                    // งานข้ามคืนยังข้ามคืนต่อเมื่อเลื่อนวันเข้า
+                    setAdminCheckoutDate(next && adminDate && adminCheckoutDate > adminDate ? shiftDay(next, 1) : '')
+                    setAdminDate(next)
+                  }}
                     className="w-full px-4 py-3 border border-zinc-200 dark:border-zinc-700 rounded-xl bg-white dark:bg-zinc-900 text-sm outline-none focus:ring-2 focus:ring-zinc-200 dark:focus:ring-zinc-700" />
                 </div>
                 <div className="space-y-1.5">
                   <label className="text-sm font-semibold text-zinc-600 dark:text-zinc-400">เวลาเข้า <span className="text-red-500">*</span></label>
                   <input type="time" value={adminTime} onChange={e => setAdminTime(e.target.value)}
+                    className="w-full px-4 py-3 border border-zinc-200 dark:border-zinc-700 rounded-xl bg-white dark:bg-zinc-900 text-sm outline-none focus:ring-2 focus:ring-zinc-200 dark:focus:ring-zinc-700" />
+                </div>
+                <div className="space-y-1.5">
+                  <label className="text-sm font-semibold text-zinc-600 dark:text-zinc-400">วันที่ออก <span className="text-[10px] text-zinc-400">(ข้ามคืนเลือกวันถัดไป)</span></label>
+                  <input type="date" aria-label="วันที่ออก" value={adminCheckoutDate || adminDate} min={adminDate || undefined} onChange={e => setAdminCheckoutDate(e.target.value)}
                     className="w-full px-4 py-3 border border-zinc-200 dark:border-zinc-700 rounded-xl bg-white dark:bg-zinc-900 text-sm outline-none focus:ring-2 focus:ring-zinc-200 dark:focus:ring-zinc-700" />
                 </div>
                 <div className="space-y-1.5">
@@ -929,11 +981,12 @@ export default function CheckInView({
                 <EventSelectCombobox events={allEvents} value={adminEventId} onChange={id => {
                   setAdminEventId(id)
                   // เติมวัน/เวลาจากตารางอีเวนต์ (ค่าแรงหน้างานคิดตามนี้) — แก้ต่อเองได้
-                  const ev = allEvents.find(e => e.id === id)
-                  if (ev?.event_date && ev.event_time) {
-                    setAdminDate(ev.event_date)
-                    setAdminTime(hhmm(ev.event_time))
-                    setAdminCheckoutTime(hhmm(ev.event_end_time))
+                  const s = retroSchedule(allEvents.find(e => e.id === id))
+                  if (s) {
+                    setAdminDate(s.date)
+                    setAdminTime(s.time)
+                    setAdminCheckoutTime(s.outTime)
+                    setAdminCheckoutDate(s.outDate)
                   }
                 }} />
               )}
@@ -1400,24 +1453,15 @@ function ActiveSessionCard({
       setError('กรุณาถ่ายรูป Check-out ก่อน')
       return
     }
-    // No confirm() — the photo already establishes intent, and an Undo
-    // affordance is visible right after checkout for accidental clicks.
+    // No confirm() — the photo already establishes intent, and the parent
+    // shows an "ยกเลิก Check-out" row for 5 minutes after an accidental click.
     setLoading(true); setError('')
     const fd = new FormData()
     fd.set('checkin_id', session.id)
     fd.set('photo', photoBase64)
-    const result = await checkOut(fd)
+    const result = await runAction(() => checkOut(fd))
     if (result.error) { setError(result.error); setLoading(false); return }
     clearPhoto()
-    setLoading(false)
-    onRefresh()
-  }
-
-  async function handleUndoCheckout() {
-    if (!confirm('ยกเลิก Check-out รอบนี้?')) return
-    setLoading(true); setError('')
-    const result = await undoCheckout(session.id)
-    if (result.error) setError(result.error)
     setLoading(false)
     onRefresh()
   }
@@ -1426,7 +1470,7 @@ function ActiveSessionCard({
     const checkinDate = new Date(session.checked_in_at).toLocaleDateString('th-TH', { day: 'numeric', month: 'short' })
     if (!confirm(`Check-out ด่วนรอบนี้?\n\n· จะตัดเวลาเป็น 23:59 ของวันที่ ${checkinDate}\n· จะไม่มีรูป Check-out\n· บันทึก [Auto] ใน note`)) return
     setLoading(true); setError('')
-    const result = await quickCheckoutStale(session.id)
+    const result = await runAction(() => quickCheckoutStale(session.id))
     if (result.error) { setError(result.error); setLoading(false); return }
     setLoading(false)
     onRefresh()
@@ -1560,13 +1604,6 @@ function ActiveSessionCard({
           <LogOut className="h-4 w-4" />
           {loading ? 'กำลัง Check-out...' : `Check-out จาก${typeMeta?.label}`}
         </button>
-        {session.checked_out_at && (
-          <button onClick={handleUndoCheckout} disabled={loading}
-            className="px-3 py-3 text-xs text-zinc-500 hover:text-zinc-800 hover:bg-zinc-100 dark:hover:bg-zinc-800 rounded-xl"
-            title="ยกเลิก Check-out (ภายใน 5 นาที)">
-            ↩
-          </button>
-        )}
       </div>
 
       {/* Quick Check-out — เฉพาะ session ค้างจากวันก่อน. ตัดที่ 23:59 ของวันนั้น

@@ -5,6 +5,7 @@ import { reverseGeocodeThai } from '@/lib/reverse-geocode'
 import { logActivity } from '@/lib/logger'
 import { revalidatePath } from 'next/cache'
 import { requireAuth } from '@/lib/auth'
+import { readAllRows } from '@/lib/read-all-rows'
 import type { DutyInput } from '../salary/compute'
 import { ONSITE_ARRIVED_STATUS, ONSITE_JOB_TYPE, shouldAdvanceToOnsite } from '../jobs/board-logic'
 import { canUseEvent } from '../jobs/ticket-logic'
@@ -22,6 +23,23 @@ async function getSession() {
 }
 
 const CHECK_TYPES = ['office', 'onsite', 'remote']
+
+type PageQuery = PromiseLike<{ data: unknown; error: { code?: string; message: string } | null }>
+
+/**
+ * อ่านตามรายการ id ทีละ 100 ตัว (id ยาวเกินไปใน URL เดียวจะถูกปฏิเสธ) และครบทุกแถวแม้เกิน 1,000
+ * พังชุดไหน = throw — ผู้เรียกต้องแจ้งผู้ใช้ ห้ามคืนข้อมูลครึ่งเดียว
+ */
+async function readByIds<T>(ids: string[], build: (chunk: string[], from: number, to: number) => PageQuery): Promise<T[]> {
+  const out: T[] = []
+  for (let i = 0; i < ids.length; i += 100) {
+    const chunk = ids.slice(i, i + 100)
+    const { rows, error } = await readAllRows<T>((from, to) => build(chunk, from, to))
+    if (error) throw new Error(error.message)
+    out.push(...rows)
+  }
+  return out
+}
 /** แถวที่ถูกประทับ paid_slip_id = คิดเงินในสลิปที่ปิดงวดแล้ว — แก้/ลบ/ย้ายอีเวนต์ไม่ได้จนกว่าจะเปิดงวด */
 const PAID_LOCKED_ERROR = 'รายการนี้คิดสลิปแล้ว ให้แอดมินเปิดงวดก่อน'
 
@@ -404,6 +422,7 @@ export async function adminCheckIn(formData: FormData) {
   const district = isOnsite ? (formData.get('district') as string || '').trim() || null : null
   const outOfProvince = isOnsite && formData.get('out_of_province') === 'true'
 
+  if (!CHECK_TYPES.includes(checkType)) return { error: 'ประเภทเช็คอินไม่ถูกต้อง' }
   if (!targetUserId) return { error: 'กรุณาเลือกพนักงาน' }
   if (!checkinDate) return { error: 'กรุณาเลือกวันที่' }
   if (!checkinTime) return { error: 'กรุณาเลือกเวลา' }
@@ -417,7 +436,9 @@ export async function adminCheckIn(formData: FormData) {
   if (dutyError) return { error: dutyError }
 
   // Build timestamp from date + time in Bangkok timezone
-  const checkedInAt = new Date(`${checkinDate}T${checkinTime}:00+07:00`).toISOString()
+  const inAt = new Date(`${checkinDate}T${checkinTime}:00+07:00`)
+  if (isNaN(inAt.getTime())) return { error: 'วันที่/เวลาเข้าไม่ถูกต้อง' }
+  const checkedInAt = inAt.toISOString()
 
   // Build checkout timestamp if provided
   let checkedOutAt: string | null = null
@@ -603,13 +624,14 @@ export async function undoCheckout(checkinId: string) {
   // Fetch the record first to verify ownership and time
   const { data: record } = await supabase
     .from('staff_checkins')
-    .select('id, user_id, checked_out_at')
+    .select('id, user_id, check_type, checked_out_at, paid_slip_id')
     .eq('id', checkinId)
     .eq('user_id', userId)
     .single()
 
   if (!record) return { error: 'ไม่พบ record' }
   if (!record.checked_out_at) return { error: 'ยังไม่ได้ Check-out' }
+  if (record.paid_slip_id) return { error: PAID_LOCKED_ERROR }
 
   // Check if within 5 minutes
   const checkoutTime = new Date(record.checked_out_at).getTime()
@@ -619,16 +641,29 @@ export async function undoCheckout(checkinId: string) {
     return { error: 'เกิน 5 นาทีแล้ว — กรุณาติดต่อ Admin' }
   }
 
-  const { error } = await supabase
+  // เปิดรอบใหม่ประเภทเดียวกันไปแล้ว = ย้อนไม่ได้ ไม่งั้นมีสองรอบซ้อนกัน
+  const { data: open, error: openError } = await supabase
+    .from('staff_checkins')
+    .select('id')
+    .eq('user_id', userId)
+    .eq('check_type', record.check_type)
+    .is('checked_out_at', null)
+  if (openError) return { error: 'เกิดข้อผิดพลาด' }
+  if (open && open.length > 0) return { error: 'เริ่มรอบใหม่ประเภทเดียวกันไปแล้ว — ยกเลิก Check-out ไม่ได้' }
+
+  const { data: undone, error } = await supabase
     .from('staff_checkins')
     .update({ checked_out_at: null })
     .eq('id', checkinId)
     .eq('user_id', userId)
+    .is('paid_slip_id', null)
+    .select('id')
 
   if (error) {
     console.error('Undo checkout error:', error)
     return { error: 'เกิดข้อผิดพลาด' }
   }
+  if (!undone || undone.length === 0) return { error: PAID_LOCKED_ERROR }
 
   await logActivity('UNDO_CHECKOUT', { checkin_id: checkinId })
 
@@ -778,8 +813,14 @@ export async function adminEditCheckin(formData: FormData) {
         || new Date(new Date(existing.checked_in_at).getTime() + bangkokOffset).toISOString().split('T')[0]
       const d = new Date(`${baseDate}T${checkoutTime}:00+07:00`)
       if (isNaN(d.getTime())) return { error: 'วันที่/เวลาออกไม่ถูกต้อง' }
-      newCheckedOutAt = d.toISOString()
-      updates.checked_out_at = newCheckedOutAt
+      // ฟอร์มส่งเวลาออกเดิมกลับมาด้วยแม้แก้แค่หน้าที่/จังหวัด — นาทีเท่าเดิม = ไม่ได้แก้ ไม่แตะ
+      // (ถ้าเขียนทับ 23:59:59 ของรอบที่ระบบปิดให้เป็น 23:59:00 สลิปจะเข้าใจว่าเป็นเวลาจริงแล้วคิด OT)
+      const sameMinute = !!existing.checked_out_at
+        && Math.floor(Date.parse(existing.checked_out_at) / 60_000) === Math.floor(d.getTime() / 60_000)
+      if (!sameMinute) {
+        newCheckedOutAt = d.toISOString()
+        updates.checked_out_at = newCheckedOutAt
+      }
     }
 
     // เทียบกับค่าที่จะเป็นผลลัพธ์จริงหลังบันทึก (ของใหม่ถ้ามี ไม่งั้นของเดิม)
@@ -991,10 +1032,16 @@ export async function getTodayEvents() {
   // Find assignments for this user to get their roles. event_staff (per event) is the
   // single source of truth — no crm_lead_staff union, which would attribute a sibling
   // sub-event's roles to every event under the same CRM lead.
-  const { data: eStaff } = await supabase.from('event_staff').select('event_id, role').eq('user_id', userId)
+  // อ่านทั้งทีมของงานช่วงนี้ เพื่อรู้ด้วยว่างานไหน "ยังไม่จัดทีม"
+  const { data: eStaff, error: staffError } = await supabase
+    .from('event_staff')
+    .select('event_id, user_id, role')
+    .in('event_id', data.map(ev => ev.id))
+  if (staffError) console.error('Get today event staff error:', staffError)
 
+  const teamedEvents = new Set((eStaff || []).map(e => e.event_id))
   const eStaffRoles = new Map<string, string[]>()
-  eStaff?.forEach(e => {
+  eStaff?.filter(e => e.user_id === userId).forEach(e => {
     if (!eStaffRoles.has(e.event_id)) eStaffRoles.set(e.event_id, [])
     eStaffRoles.get(e.event_id)!.push(e.role)
   })
@@ -1012,7 +1059,8 @@ export async function getTodayEvents() {
       color: roleMap[r]?.color || '#6b7280'
     }))
 
-    return { ...ev, assigned_roles }
+    // อ่านทีมไม่สำเร็จ = ไม่รู้ว่าจัดทีมหรือยัง ห้ามเดาว่า "ยังไม่จัดทีม"
+    return { ...ev, assigned_roles, no_team: !staffError && !teamedEvents.has(ev.id) }
   })
 
   // If user is admin/owner, they can see all events (but they still get their role attached if applicable)
@@ -1020,8 +1068,8 @@ export async function getTodayEvents() {
     return mappedEvents
   }
 
-  // Filter events: non-admin must be assigned to the event (via event_staff)
-  const allowedEvents = mappedEvents.filter(ev => ev.assigned_roles.length > 0)
+  // ไม่ใช่แอดมิน: งานที่ตัวเองอยู่ในทีม + งานที่ยังไม่จัดทีม (กติกาเดียวกับ canUseEvent ตอนกดเช็คอิน)
+  const allowedEvents = mappedEvents.filter(ev => ev.assigned_roles.length > 0 || ev.no_team)
 
   return allowedEvents
 }
@@ -1041,9 +1089,42 @@ export async function getStaffList() {
 
 // ─── Report Data (Admin Only) ─────────────────────────────
 
+type ReportRow = {
+  id: string
+  user_id: string
+  check_type: string
+  checked_in_at: string
+  checked_out_at: string | null
+  note: string | null
+  latitude: number | null
+  longitude: number | null
+  photo_url: string | null
+  checkout_photo_url: string | null
+  event_id: string | null
+  duties: string[] | null
+  province: string | null
+  district: string | null
+  out_of_province: boolean | null
+  paid_slip_id: string | null
+  events: { id: string; name: string } | null
+  profiles: { id: string; full_name: string | null; nickname: string | null } | null
+}
+
+const REPORT_READ_ERROR = 'โหลดรายงานไม่สำเร็จ กรุณาลองใหม่'
+
 export async function getCheckinReportData(startDate: string, endDate: string) {
   const { userId, role } = await getSession()
   if (!userId) return { records: [], staff: [] }
+  try {
+    return await loadCheckinReport(userId, role, startDate, endDate)
+  } catch (e) {
+    // ห้ามคืนรายงานว่าง/ครึ่งเดียวแบบเงียบๆ — หน้ารายงานแสดงข้อความนี้
+    console.error('Checkin report error:', e)
+    return { records: [], staff: [], error: REPORT_READ_ERROR }
+  }
+}
+
+async function loadCheckinReport(userId: string, role: string, startDate: string, endDate: string) {
   const isAdmin = role === 'admin'
 
   const supabase = createServiceClient()
@@ -1052,13 +1133,15 @@ export async function getCheckinReportData(startDate: string, endDate: string) {
   const endISO = new Date(`${endDate}T23:59:59+07:00`).toISOString()
 
   // Non-admins see only their own records; admins see everyone's.
-  let recordsQuery = supabase
-    .from('staff_checkins')
-    .select('id, user_id, check_type, checked_in_at, checked_out_at, note, latitude, longitude, photo_url, checkout_photo_url, event_id, duties, province, district, out_of_province, paid_slip_id, events:event_id(id, name, crm_lead_id), profiles:user_id(id, full_name, nickname)')
-    .gte('checked_in_at', startISO)
-    .lte('checked_in_at', endISO)
-    .order('checked_in_at', { ascending: true })
-  if (!isAdmin) recordsQuery = recordsQuery.eq('user_id', userId)
+  const recordsQuery = readAllRows<ReportRow>((from, to) => {
+    let q = supabase
+      .from('staff_checkins')
+      .select('id, user_id, check_type, checked_in_at, checked_out_at, note, latitude, longitude, photo_url, checkout_photo_url, event_id, duties, province, district, out_of_province, paid_slip_id, events:event_id(id, name, crm_lead_id), profiles:user_id(id, full_name, nickname)')
+      .gte('checked_in_at', startISO)
+      .lte('checked_in_at', endISO)
+    if (!isAdmin) q = q.eq('user_id', userId)
+    return q.order('checked_in_at', { ascending: true }).order('id', { ascending: true }).range(from, to)
+  })
 
   // Non-admins only need their own profile for the staff list (used for the
   // per-staff breakdown row).
@@ -1070,7 +1153,9 @@ export async function getCheckinReportData(startDate: string, endDate: string) {
 
   const [recordsResult, staffResult] = await Promise.all([recordsQuery, staffQuery])
 
-  const records = recordsResult.data || []
+  const readError = recordsResult.error || staffResult.error
+  if (readError) throw new Error(readError.message)
+  const records = recordsResult.rows
   if (records.length === 0) return { records: [], staff: staffResult.data || [] }
 
   // Parse [ref:closure:UUID] / [ref:jce:UUID] tags out of `note` for records
@@ -1094,32 +1179,29 @@ export async function getCheckinReportData(startDate: string, endDate: string) {
 
   const eventIds = Array.from(new Set(records.map(r => r.event_id).filter(Boolean))) as string[]
 
-  const [
-    { data: closureRows },
-    { data: jceRows },
-  ] = await Promise.all([
-    closureIds.length > 0
-      ? supabase.from('event_closures').select('id, event_name').in('id', closureIds)
-      : Promise.resolve({ data: [] as { id: string; event_name: string }[] }),
-    jceIds.length > 0
-      ? supabase.from('job_cost_events').select('id, event_name, source_event_id').in('id', jceIds)
-      : Promise.resolve({ data: [] as { id: string; event_name: string; source_event_id: string | null }[] }),
+  const [closureRows, jceRows] = await Promise.all([
+    readByIds<{ id: string; event_name: string }>(closureIds, (ids, from, to) =>
+      supabase.from('event_closures').select('id, event_name').in('id', ids).order('id').range(from, to)),
+    readByIds<{ id: string; event_name: string; source_event_id: string | null }>(jceIds, (ids, from, to) =>
+      supabase.from('job_cost_events').select('id, event_name, source_event_id').in('id', ids).order('id').range(from, to)),
   ])
 
   const closureMap = new Map<string, string>()
-  closureRows?.forEach(c => closureMap.set(c.id, c.event_name))
+  closureRows.forEach(c => closureMap.set(c.id, c.event_name))
   const jceMap = new Map<string, { name: string; sourceEventId: string | null }>()
-  jceRows?.forEach(j => jceMap.set(j.id, { name: j.event_name, sourceEventId: j.source_event_id }))
+  jceRows.forEach(j => jceMap.set(j.id, { name: j.event_name, sourceEventId: j.source_event_id }))
 
   // jce rows may carry a source_event_id we can use for role lookup (event_staff).
   // Add those to eventIds so the staff-role join below finds them.
-  jceRows?.forEach(j => { if (j.source_event_id) eventIds.push(j.source_event_id) })
+  jceRows.forEach(j => { if (j.source_event_id) eventIds.push(j.source_event_id) })
   const dedupedEventIds = Array.from(new Set(eventIds))
 
   // Roles resolve from event_staff only (per event). No crm_lead_staff union — that
   // would attribute a sibling sub-event's roles to every event under the same lead.
-  const [{ data: eStaff }, { data: settingsData }] = await Promise.all([
-    dedupedEventIds.length > 0 ? supabase.from('event_staff').select('event_id, user_id, role').in('event_id', dedupedEventIds) : { data: [] },
+  const [eStaff, { data: settingsData }] = await Promise.all([
+    readByIds<{ event_id: string; user_id: string; role: string }>(dedupedEventIds, (ids, from, to) =>
+      supabase.from('event_staff').select('event_id, user_id, role').in('event_id', ids)
+        .order('event_id').order('user_id').order('role').range(from, to)),
     supabase.from('crm_settings').select('value, label_th, color').eq('category', 'staff_role')
   ])
 
@@ -1129,7 +1211,7 @@ export async function getCheckinReportData(startDate: string, endDate: string) {
   })
 
   const eRoleMap = new Map<string, string[]>()
-  eStaff?.forEach(e => {
+  eStaff.forEach(e => {
     const key = `${e.event_id}_${e.user_id}`
     if (!eRoleMap.has(key)) eRoleMap.set(key, [])
     eRoleMap.get(key)!.push(e.role)
@@ -1469,18 +1551,21 @@ export async function backfillCheckinEvents(): Promise<{
 
   const supabase = createServiceClient()
 
-  const { data: candidates, error: fetchErr } = await supabase
-    .from('staff_checkins')
-    .select('id, user_id, checked_in_at, note')
-    .eq('check_type', 'onsite')
-    .is('event_id', null)
+  const { rows: candidates, error: fetchErr } = await readAllRows<{ id: string; user_id: string; checked_in_at: string; note: string | null }>((from, to) =>
+    supabase
+      .from('staff_checkins')
+      .select('id, user_id, checked_in_at, note')
+      .eq('check_type', 'onsite')
+      .is('event_id', null)
+      .order('id')
+      .range(from, to))
 
   if (fetchErr) {
     console.error('Backfill fetch error:', fetchErr)
     return { ...empty, error: 'ดึงข้อมูลไม่สำเร็จ' }
   }
 
-  if (!candidates || candidates.length === 0) return empty
+  if (candidates.length === 0) return empty
 
   const REF_RE = /\[ref:(closure|jce):[0-9a-fA-F-]{36}\]/
 
@@ -1496,14 +1581,23 @@ export async function backfillCheckinEvents(): Promise<{
 
   // ─── Phase 1: expense_claims.from_checkin_id → job_cost_events ──────────
   const checkinIds = remaining.map(c => c.id)
-  const { data: expenses } = await supabase
-    .from('expense_claims')
-    .select('from_checkin_id, job_event_id')
-    .in('from_checkin_id', checkinIds)
-    .not('job_event_id', 'is', null)
+  let expenses: { from_checkin_id: string | null; job_event_id: string | null }[]
+  try {
+    expenses = await readByIds(checkinIds, (ids, from, to) =>
+      supabase
+        .from('expense_claims')
+        .select('from_checkin_id, job_event_id')
+        .in('from_checkin_id', ids)
+        .not('job_event_id', 'is', null)
+        .order('id')
+        .range(from, to))
+  } catch (e) {
+    console.error('Backfill expense read error:', e)
+    return { ...empty, error: 'ดึงข้อมูลไม่สำเร็จ' }
+  }
 
   const expenseByCheckin = new Map<string, string>() // checkinId → job_event_id
-  expenses?.forEach(e => {
+  expenses.forEach(e => {
     if (e.from_checkin_id && e.job_event_id && !expenseByCheckin.has(e.from_checkin_id)) {
       expenseByCheckin.set(e.from_checkin_id, e.job_event_id)
     }
@@ -1511,13 +1605,17 @@ export async function backfillCheckinEvents(): Promise<{
 
   if (expenseByCheckin.size > 0) {
     const jobEventIds = Array.from(new Set(Array.from(expenseByCheckin.values())))
-    const { data: jceRows } = await supabase
-      .from('job_cost_events')
-      .select('id, source_event_id')
-      .in('id', jobEventIds)
+    let jceRows: { id: string; source_event_id: string | null }[]
+    try {
+      jceRows = await readByIds(jobEventIds, (ids, from, to) =>
+        supabase.from('job_cost_events').select('id, source_event_id').in('id', ids).order('id').range(from, to))
+    } catch (e) {
+      console.error('Backfill job event read error:', e)
+      return { ...empty, error: 'ดึงข้อมูลไม่สำเร็จ' }
+    }
 
     const jceSourceMap = new Map<string, string | null>()
-    jceRows?.forEach(j => jceSourceMap.set(j.id, j.source_event_id))
+    jceRows.forEach(j => jceSourceMap.set(j.id, j.source_event_id))
 
     const stillRemaining: typeof remaining = []
     for (const c of remaining) {
@@ -1559,14 +1657,22 @@ export async function backfillCheckinEvents(): Promise<{
     const rangeStartISO = new Date(`${minDate}T00:00:00+07:00`).toISOString()
     const rangeEndISO = new Date(`${maxDate}T23:59:59+07:00`).toISOString()
 
-    const { data: closures } = await supabase
-      .from('event_closures')
-      .select('id, event_date')
-      .gte('event_date', rangeStartISO)
-      .lte('event_date', rangeEndISO)
+    // อ่านไม่ครบ = งานที่กำกวมอาจดูเหมือนมีงานเดียวแล้วผูกผิด จึงหยุดแทนการเดา
+    const { rows: closures, error: closureErr } = await readAllRows<{ id: string; event_date: string | null }>((from, to) =>
+      supabase
+        .from('event_closures')
+        .select('id, event_date')
+        .gte('event_date', rangeStartISO)
+        .lte('event_date', rangeEndISO)
+        .order('id')
+        .range(from, to))
+    if (closureErr) {
+      console.error('Backfill closure read error:', closureErr)
+      return { ...empty, fixed: fixedByExpense, fixedByExpense, alreadyLinked, error: 'ดึงข้อมูลการปิดงานไม่สำเร็จ' }
+    }
 
     const closureByDate = new Map<string, string[]>()
-    closures?.forEach(c => {
+    closures.forEach(c => {
       if (!c.event_date) return
       const d = bangkokDate(c.event_date)
       if (!closureByDate.has(d)) closureByDate.set(d, [])
