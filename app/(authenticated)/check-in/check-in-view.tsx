@@ -13,7 +13,7 @@ import LeaveSection from './leave-section'
 import type { LeaveRecord } from './leave-actions'
 import { hhmm, shiftDay, type DutyInput } from '../salary/compute'
 import { THAI_PROVINCES } from '@/lib/thai-address'
-import { retroSchedule, runAction, undoableCheckouts } from './checkin-client'
+import { isForgottenSession, retroSchedule, runAction, undoableCheckouts } from './checkin-client'
 import EventSelectCombobox from '../finance/new/event-select-combobox'
 import Link from 'next/link'
 import { appFileUrl } from '@/lib/file-url'
@@ -506,7 +506,7 @@ export default function CheckInView({
   // the user can't miss a session that crossed midnight without checking out.
   const nowMs = currentTime.getTime()
   const undoable = undoableCheckouts(myHistory, activeTypes, nowMs)
-  const firstStaleSession = myActiveCheckins.find(s => isSessionStale(s.checked_in_at, nowMs))
+  const firstStaleSession = myActiveCheckins.find(s => isForgottenSession(s.checked_in_at, nowMs))
 
   return (
     <div className="space-y-6 pb-24 md:pb-6 max-w-2xl mx-auto">
@@ -1468,7 +1468,7 @@ function ActiveSessionCard({
 
   async function handleQuickCheckout() {
     const checkinDate = new Date(session.checked_in_at).toLocaleDateString('th-TH', { day: 'numeric', month: 'short' })
-    if (!confirm(`Check-out ด่วนรอบนี้?\n\n· จะตัดเวลาเป็น 23:59 ของวันที่ ${checkinDate}\n· จะไม่มีรูป Check-out\n· บันทึก [Auto] ใน note`)) return
+    if (!confirm(`Check-out ด่วนรอบนี้?\n\n· จะตัดเวลาเป็น 23:59 ของวันที่ ${checkinDate}\n· จะไม่มีรูป Check-out\n· จะไม่คิด OT จนกว่าแอดมินใส่เวลาออกจริง`)) return
     setLoading(true); setError('')
     const result = await runAction(() => quickCheckoutStale(session.id))
     if (result.error) { setError(result.error); setLoading(false); return }
@@ -1481,6 +1481,8 @@ function ActiveSessionCard({
   // `now` is threaded down from the parent's ticking clock so this stays pure
   // (React 19's purity rule rejects `Date.now()` during render).
   const isStale = isSessionStale(session.checked_in_at, now)
+  // ข้ามเที่ยงคืนแต่ยังไม่ถึง 06:00 = ยังทำงานอยู่ ไม่ใช่ลืม
+  const isForgotten = isForgottenSession(session.checked_in_at, now)
   const daysAgo = isStale
     ? Math.max(1, Math.floor((now - new Date(session.checked_in_at).getTime()) / (24 * 60 * 60 * 1000)))
     : 0
@@ -1493,9 +1495,14 @@ function ActiveSessionCard({
       : 'border-violet-200 dark:border-violet-900/50 from-violet-50/60 dark:from-violet-950/20'
 
   return (
-    <div id={`active-session-${session.id}`} className={`relative overflow-hidden rounded-2xl border bg-gradient-to-br to-white dark:to-zinc-900 p-5 space-y-4 ${accent} ${isStale ? 'ring-2 ring-amber-300 dark:ring-amber-700' : ''}`}>
-      {/* Stale warning banner — shown when session is from before today */}
-      {isStale && (
+    <div id={`active-session-${session.id}`} className={`relative overflow-hidden rounded-2xl border bg-gradient-to-br to-white dark:to-zinc-900 p-5 space-y-4 ${accent} ${isForgotten ? 'ring-2 ring-amber-300 dark:ring-amber-700' : ''}`}>
+      {isStale && !isForgotten && (
+        <p className="px-3 py-2 rounded-lg bg-white/70 dark:bg-zinc-800/60 text-xs font-semibold text-zinc-700 dark:text-zinc-200">
+          กำลังทำงานข้ามคืน — กด Check-out ปกติเมื่อเลิกงาน ระบบนับเวลาต่อเนื่องให้
+        </p>
+      )}
+      {/* Stale warning banner — ลืมเช็คเอาต์ (เลย 06:00 ของวันถัดไป) */}
+      {isForgotten && (
         <div className="flex items-center gap-2 px-3 py-2 -mx-2 -mt-2 mb-1 rounded-lg bg-amber-100 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-900/50 text-amber-800 dark:text-amber-300 text-xs font-semibold">
           <AlertCircle className="h-3.5 w-3.5 shrink-0" />
           <span>
@@ -1608,7 +1615,7 @@ function ActiveSessionCard({
 
       {/* Quick Check-out — เฉพาะ session ค้างจากวันก่อน. ตัดที่ 23:59 ของวันนั้น
           โดยไม่ต้องใส่รูป — ใช้กรณีลืม checkout จริงๆ ที่รูปย้อนหลังไม่ใช่ proof */}
-      {isStale && (
+      {isForgotten && (
         <button onClick={handleQuickCheckout} disabled={loading}
           className="w-full flex items-center justify-center gap-2 py-2.5 px-4 rounded-xl border border-amber-300 dark:border-amber-800 bg-amber-50/60 dark:bg-amber-950/30 text-amber-800 dark:text-amber-300 text-xs font-semibold hover:bg-amber-100 dark:hover:bg-amber-950/50 transition-colors disabled:opacity-50">
           <AlertCircle className="h-3.5 w-3.5" />
