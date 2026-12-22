@@ -73,7 +73,7 @@ ok('PERSONAL_DOC_TYPES = ทุกประเภทที่ party เป็น
     .filter(c => DOC_TYPES[c].party === 'employee' || DOC_TYPES[c].party === 'applicant')
     .sort()
   assert.deepEqual([...PERSONAL_DOC_TYPES].sort(), expected)
-  for (const c of ['SC', 'JA', 'IA'] as const) assert.ok(PERSONAL_DOC_TYPES.includes(c), `ต้องมี ${c}`)
+  for (const c of ['SC', 'EC', 'JA', 'IA'] as const) assert.ok(PERSONAL_DOC_TYPES.includes(c), `ต้องมี ${c}`)
   for (const c of DOC_TYPE_CODES) {
     const personal = DOC_TYPES[c].party === 'employee' || DOC_TYPES[c].party === 'applicant'
     assert.equal(PERSONAL_DOC_TYPES.includes(c), personal, c)

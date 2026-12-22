@@ -23,7 +23,7 @@ import type { DocumentPdfData } from './document-pdf'
 
 // ============================================================================
 // แบบฟอร์ม HR — ใบสมัครงาน (JA) / ใบสมัครนักศึกษาฝึกงาน (IA) / ใบลาออก (RS)
-// / หนังสือรับรองเงินเดือน (SC)
+// / หนังสือรับรองเงินเดือน (SC) / หนังสือรับรองการทำงาน (EC)
 // เลย์เอาต์ตามแบบฟอร์มกระดาษของบริษัท (docs/document/template/*.pdf)
 // ที่เหลืออีก 10 ประเภทยังใช้ document-pdf.tsx ตัวเดิม
 // ============================================================================
@@ -322,11 +322,13 @@ function makeField(def: DocTypeDef, meta: Record<string, unknown>) {
 // ============================================================================
 
 function FormHeader({
-  data, color, right,
+  data, color, right, legalLine,
 }: {
   data: DocumentPdfData
   color: string
   right: 'photo' | 'docno'
+  /** พิมพ์เลขทะเบียนนิติบุคคล + โทร. แทนชื่อภาษาอังกฤษ (EC) */
+  legalLine?: boolean
 }) {
   const { doc, brand } = data
   return (
@@ -336,7 +338,11 @@ function FormHeader({
         {brand?.logo_url ? <Image style={s.logo} src={brand.logo_url} /> : null}
         <Text style={[s.brandName, { color }]}>{companyName(brand?.name_th || '')}</Text>
         {brand?.address ? <Text style={s.brandLine}>{brand.address}</Text> : null}
-        {brand?.name_en ? <Text style={s.brandLine}>{brand.name_en.toUpperCase()}</Text> : null}
+        {legalLine ? (
+          <Text style={s.brandLine}>
+            {[brand?.tax_id && `เลขทะเบียนนิติบุคคล ${brand.tax_id}`, brand?.phone && `โทร. ${brand.phone}`].filter(Boolean).join('  ')}
+          </Text>
+        ) : brand?.name_en ? <Text style={s.brandLine}>{brand.name_en.toUpperCase()}</Text> : null}
       </View>
       {right === 'photo' ? (
         <View style={s.photoBox}>
@@ -889,6 +895,120 @@ export function SalaryCertificatePDF(data: DocumentPdfData) {
 }
 
 // ============================================================================
+// EC — หนังสือรับรองการทำงาน / Certificate of Employment
+// ============================================================================
+
+const EC_BORDER = '#e8c4c4'
+
+/** แถบหัวข้อ + ตารางป้ายชื่อ/ค่า 2 คอลัมน์ */
+function CertTable({ title, rows, color }: { title: string; rows: [string, string][]; color: string }) {
+  return (
+    <View wrap={false} style={{ marginBottom: 8 }}>
+      <View style={[s.sectionBar, { backgroundColor: color, paddingVertical: 5 }]}>
+        <Text style={[s.sectionBarText, { fontSize: 13 }]}>{title}</Text>
+      </View>
+      <View style={[s.table, { borderColor: EC_BORDER, marginBottom: 0 }]}>
+        {rows.map(([label, val], i) => (
+          <View key={label} style={[i === rows.length - 1 ? s.tRowLast : s.tRow, { borderBottomColor: EC_BORDER }]}>
+            <Text style={[s.cell, {
+              width: '32%', backgroundColor: '#fdf2f2', borderRightColor: EC_BORDER,
+              fontWeight: 'bold', fontSize: 13, paddingVertical: 5, paddingHorizontal: 7,
+            }]}
+            >
+              {label}
+            </Text>
+            <Text style={[s.cellLast, { width: '68%', fontSize: 13, paddingVertical: 5, paddingHorizontal: 7 }]}>
+              {val || '-'}
+            </Text>
+          </View>
+        ))}
+      </View>
+    </View>
+  )
+}
+
+export function EmploymentCertificatePDF(data: DocumentPdfData) {
+  const { doc, brand, approver } = data
+  const def = DOC_TYPES.EC
+  const meta = (doc.meta || {}) as Record<string, unknown>
+  const color = HR_THEME.EC
+  const { value, str } = makeField(def, meta)
+
+  const docDate = formatThaiDate(doc.doc_date || doc.created_at)
+  const approved = ['issued', 'sent', 'closed'].includes(doc.status)
+  const money = (key: string) => {
+    const n = Number(meta[key] ?? 0)
+    return n > 0 ? { n, text: n.toLocaleString('th-TH', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) } : null
+  }
+  const salary = money('base_salary')
+  const other = money('other_income')
+  const para = [s.para, { fontSize: 13.5, lineHeight: 1.5, textIndent: 36 }]
+  const signBox = { width: '50%', minHeight: 110, padding: 8, alignItems: 'center', justifyContent: 'center' } as const
+
+  return (
+    <Document>
+      <Page size="A4" style={s.page}>
+        <Chrome doc={doc} />
+        <FormHeader data={data} color={color} right="docno" legalLine />
+        <View style={[s.thickRule, { borderBottomColor: color }]} />
+
+        <Text style={[s.title, { color }]}>{def.label.th}</Text>
+        <Text style={s.subtitle}>{def.label.en}</Text>
+        <VoidNote doc={doc} />
+
+        <Text style={{ fontSize: 13.5, textAlign: 'right', marginBottom: 8 }}>
+          {`วันที่ ${docDate.split(' ').join(' / ')}`}
+        </Text>
+        <Text style={para}>
+          {`หนังสือฉบับนี้ให้ไว้เพื่อรับรองว่า บุคคลตามรายละเอียดด้านล่างเป็นพนักงานของ${companyName(brand?.name_th || '')} จริง และยังคงปฏิบัติงานอยู่จนถึงปัจจุบัน`}
+        </Text>
+
+        <CertTable
+          title="ข้อมูลพนักงาน"
+          color={color}
+          rows={[
+            ['ชื่อ-นามสกุล', doc.party_name || ''],
+            ['เลขบัตรประชาชน/หนังสือเดินทาง', doc.party_id_card || ''],
+            ['วันที่เริ่มงาน', value('start_date')],
+          ]}
+        />
+        <CertTable
+          title="ตำแหน่งและรายได้"
+          color={color}
+          rows={[
+            ['ตำแหน่ง', str('position')],
+            ['แผนก/ฝ่าย', str('department')],
+            ['ลักษณะงาน', str('job_description')],
+            ['อัตราเงินเดือน', salary ? `${salary.text} บาทต่อเดือน (${numberToThaiBahtText(salary.n)})` : ''],
+            ['รายได้อื่น (ถ้ามี)', other ? `${other.text} บาทต่อเดือน` : ''],
+          ]}
+        />
+
+        <Text style={para}>
+          {`บริษัทขอรับรองว่าข้อความข้างต้นเป็นความจริงทุกประการ และออกหนังสือฉบับนี้เพื่อใช้ประกอบ ${str('purpose') || '....................'}`}
+        </Text>
+
+        {/* ลายเซ็น/ชื่อผู้ลงนามขึ้นเมื่ออนุมัติแล้วเท่านั้น */}
+        <View style={{ flexDirection: 'row', borderWidth: 0.8, borderColor: '#333', marginTop: 8 }} wrap={false}>
+          <View style={[signBox, { borderRightWidth: 0.8, borderRightColor: '#333' }]}>
+            <Text style={{ fontSize: 11.5, color: '#777' }}>(ประทับตราบริษัท ถ้ามี)</Text>
+          </View>
+          <View style={signBox}>
+            <SignBox
+              label="กรรมการ / ผู้มีอำนาจลงนาม"
+              width="80%"
+              name={approved ? approver?.full_name : null}
+              signatureUrl={approved ? approver?.signature_url : null}
+              dateText={approved && doc.approved_at ? `วันที่ ${formatThaiDate(doc.approved_at)}` : undefined}
+            />
+          </View>
+        </View>
+      </Page>
+    </Document>
+  )
+}
+
+// ============================================================================
 // ตัวสลับตามประเภท — document-pdf.tsx เรียกตัวนี้
 // ============================================================================
 
@@ -896,5 +1016,6 @@ export function HrFormPDF(data: DocumentPdfData) {
   if (data.doc.doc_type === 'IA') return InternshipApplicationPDF(data)
   if (data.doc.doc_type === 'RS') return ResignationPDF(data)
   if (data.doc.doc_type === 'SC') return SalaryCertificatePDF(data)
+  if (data.doc.doc_type === 'EC') return EmploymentCertificatePDF(data)
   return JobApplicationPDF(data)
 }

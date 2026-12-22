@@ -15,8 +15,8 @@ import {
 import DocRichTextEditor from './doc-rich-text-editor'
 import { cn } from '@/lib/utils'
 import {
-  DOC_TYPES, PARTY_LABEL, SC_LOCKED_META_KEYS, SC_LOCKED_PARTY_KEYS,
-  calcDocumentTotals, groupMetaFields, isHtmlEmpty, isMetaEmpty,
+  ADMIN_ONLY_META_KEY, DOC_TYPES, PARTY_LABEL, SC_LOCKED_META_KEYS, SC_LOCKED_PARTY_KEYS,
+  calcDocumentTotals, groupMetaFields, isHtmlEmpty, isMetaEmpty, isSelfCertificate,
   type DocBrandRow, type DocTypeCode, type DocumentItemRow, type DocumentRow,
   type MetaField, type MetaTableRow, type VatMode,
 } from '../doc-types'
@@ -165,11 +165,11 @@ export default function DocumentForm({ doc, items: initialItems, refCandidates, 
   const partyLabel = PARTY_LABEL[def.party].th
   const isPerson = def.party === 'applicant' || def.party === 'employee'
 
-  // SC: ตำแหน่ง/แผนก/วันเริ่มงาน/เงินเดือน + ข้อมูลผู้ถูกรับรอง มาจากฐานข้อมูล ไม่ใช่จากช่องกรอก
+  // SC/EC: ตำแหน่ง/แผนก/วันเริ่มงาน/เงินเดือน + ข้อมูลผู้ถูกรับรอง มาจากฐานข้อมูล ไม่ใช่จากช่องกรอก
   // ล็อกไว้ให้ตรงกับยามฝั่ง server (actions.ts::saveDraft) — admin แก้ได้
-  const scLocked = doc.doc_type === 'SC' && role !== 'admin'
+  const scLocked = isSelfCertificate(doc.doc_type) && role !== 'admin'
   const lockedParty = (k: string) => scLocked && (SC_LOCKED_PARTY_KEYS as readonly string[]).includes(k)
-  const lockedMeta = (k: string) => scLocked && (SC_LOCKED_META_KEYS as readonly string[]).includes(k)
+  const lockedMeta = (k: string) => scLocked && (k === ADMIN_ONLY_META_KEY || (SC_LOCKED_META_KEYS as readonly string[]).includes(k))
 
   const [docDate, setDocDate] = useState(doc.doc_date || '')
   const [notes, setNotes] = useState(doc.notes || '')
